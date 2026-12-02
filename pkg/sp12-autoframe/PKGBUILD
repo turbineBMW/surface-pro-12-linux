@@ -14,12 +14,20 @@
 
 pkgname=sp12-autoframe
 pkgver=0.9
-pkgrel=1
+pkgrel=2
 pkgdesc="Surface Pro 12 (Intel): automatic framing (face-following crop) for the front camera through the ISP relay"
 arch=('x86_64')
 url="https://github.com/turbineBMW/surface-pro-12-linux"
 license=('MIT' 'Apache-2.0')
-depends=('gstreamer' 'gst-plugins-base-libs' 'openvino' 'openvino-intel-npu-plugin' 'opencv'
+# The plugin links sonames that change with every OpenCV minor release
+# (5.1 -> libopencv_core.so.501) and every OpenVINO release (2026.4.1 ->
+# libopenvino.so.2641), and Arch's packages provide no soname versions. Without
+# these ranges an update leaves the plugin unloadable, and then neither relay
+# streams (both use sp12bt601 and sp12isplock), with no error from pacman: that
+# happened with OpenCV 5.0 -> 5.1. With them, pacman stops on the update until
+# this package is rebuilt: bump pkgrel and the ranges to the new versions.
+depends=('gstreamer' 'gst-plugins-base-libs' 'openvino-intel-npu-plugin'
+         'opencv>=5.1' 'opencv<5.2' 'openvino>=2026.4.1' 'openvino<2026.4.2'
          'sp12-camera-hal>=2025.12.10-9' 'v4l2-relayd' 'intel-npu-driver')
 optdepends=('openvino-intel-gpu-plugin: GPU fallback for the face detector')
 makedepends=('meson' 'ninja' 'pkgconf')
