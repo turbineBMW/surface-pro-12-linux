@@ -2,7 +2,25 @@
 
 Stock Limine 12.9.0 (Omarchy's bootloader) never runs on this machine: the
 firmware skips its boot entry and falls through to the next one. Two separate
-bugs are involved; both are fixed by `limine/patches/` (packaged in `pkg/limine`).
+bugs are involved. Bug 1 is fixed upstream since 12.11; bug 2 still needs
+`limine/patches/0001` (packaged in `pkg/limine`).
+
+Stock 12.11.3 still freezes here on bug 2; `pkg/limine` (1:12.11.3) carries
+only that fix.
+
+**Keep the package held.** `omarchy refresh pacman` (run by channel switches and
+`omarchy reinstall`) rewrites `/etc/pacman.conf` and runs `pacman -Syyuu`, which
+downgrades the epoch-1 build to Arch's stock limine; its hooks then copy the
+stock binary to `\EFI\limine\limine_x64.efi` and the machine stops booting (this
+happened with the Omarchy 4.6 RC switch, 2026-12-02). A `pre-refresh-pacman`
+Omarchy hook (`userspace/omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages`,
+installed to `~/.config/omarchy/hooks/pre-refresh-pacman.d/`) puts `IgnorePkg`
+for limine and our other patched builds into the new config before that
+transaction. To update Limine, bump `pkg/limine`, rebuild and `pacman -U` it.
+
+Recovery if it happens anyway: from Windows, copy `\EFI\Linux\omarchy_linux-sp12test.efi`
+over `\EFI\limine\limine_x64.efi` on OMARCHY_EFI; the firmware then boots that
+UKI directly (no menu), and `pacman -U` of the patched package restores Limine.
 
 ## 1. Firmware refuses images without NX_COMPAT
 
@@ -19,7 +37,8 @@ systemd-boot (0x0160) and the kernel's EFI stub (0x0100) carry the flag.
   not have the NX_COMPAT DLL Characteristic…"*. With the flag, Limine runs to its
   menu and boots Linux under the full Mu memory-protection profile (no faults).
 
-Fix: `0002-picoefi-x86_64-set-nx-compat.patch` (PicoEFI).
+Fix: set the flag in PicoEFI's header (our former `0002`). Upstream since
+12.11, whose PicoEFI rewrite declares NX compatibility.
 
 ## 2. Writing firmware-owned memory freezes the machine
 

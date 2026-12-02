@@ -331,4 +331,23 @@ for f in "usr/bin/sp12-power-tune" "usr/lib/systemd/system/sp12-power-tune.servi
   grep -q "$f" "$root/pkg/sp12-flex-tools/PKGBUILD" || fail "the package installs $f"
 done
 
+# Omarchy pre-refresh-pacman hook: holds our builds in a freshly written
+# pacman.conf, once, replacing older versions of its block.
+hold="$u/omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages"
+pc="$scratch/pacman.conf"
+want="IgnorePkg = limine libcamera libcamera-ipa libcamera-tools pipewire-libcamera bluez bluez-libs bluez-utils"
+printf '# pacman.conf\n\n[options]\nColor\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n' >"$pc"
+SP12_PACMAN_CONF=$pc "$hold" >/dev/null
+[[ $(sed -n 4,5p "$pc") == "# sp12: hold"*$'\n'"$want" ]] || fail "the hold goes right after [options]"
+cp "$pc" "$scratch/once"
+[[ -z $(SP12_PACMAN_CONF=$pc "$hold") ]] && cmp -s "$pc" "$scratch/once" ||
+  fail "a second run changes nothing"
+sed -i 's/^IgnorePkg = .*/IgnorePkg = limine/' "$pc"
+printf 'IgnorePkg = limine\n' >>"$pc"
+SP12_PACMAN_CONF=$pc "$hold" >/dev/null
+[[ $(grep -c '^IgnorePkg' "$pc") == 1 && $(grep -c '^# sp12: hold' "$pc") == 1 && $(grep '^IgnorePkg' "$pc") == "$want" ]] ||
+  fail "an outdated block and the first version's limine-only line are replaced, not duplicated"
+grep -q 'omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages' "$root/pkg/sp12-flex-tools/PKGBUILD" ||
+  fail "the package ships the hold hook"
+
 echo "ok - sp12-flex-tools Flex Keyboard, touchpad and power-tune checks"

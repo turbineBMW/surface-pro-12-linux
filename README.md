@@ -25,7 +25,7 @@ needs 7.4).
 | Flex Keyboard detached over Bluetooth | ✅ | LE legacy OOB SMP (`dkms/`) + `sp12-flex-pair` (`userspace/`) |
 | Accelerometer / ALS / auto-rotation | ✅ | Microsoft's ISH firmware (not redistributable, see below); `sp12-als` streams the light sensor for auto-brightness |
 | Speakers, mic, Wi-Fi, Bluetooth, backlight | ✅ | stock kernel |
-| Limine (Omarchy's bootloader) | ✅ with patches | NX_COMPAT + firmware-memory fix (`limine/`, `pkg/limine`) |
+| Limine (Omarchy's bootloader) | ✅ with a patch | firmware-memory fix (`limine/`, `pkg/limine`); the NX_COMPAT fix is upstream since 12.11; held through Omarchy package refreshes (below) |
 | Limine `protocol: linux` | ❌ | freezes after handoff; `protocol: efi` / UKI works (see `docs/limine.md`) |
 | Rear (OV13858) + front (IMX681) cameras | ✅ | `ov13858` power, new `imx681`, `ipu-bridge` entries (`dkms/`). Two pipelines: the IPU7 hardware ISP (kernel 7.4+, `isp/`, `dkms/psys/`) or libcamera's software ISP (`pkg/libcamera-sp12`); apps and browsers get them through PipeWire |
 | Automatic framing (front camera) | ✅ | face-following crop in the hardware ISP, YuNet on the NPU (`autoframe/`, `pkg/sp12-autoframe`), Omarchy bar widget |
@@ -47,7 +47,8 @@ needs 7.4).
   libcamera software-ISP default (`environment.d`), and the NFC reader daemon
   (`sp12-nfc`) with its Omarchy plugin (`omarchy/plugins/sp12.nfc`: chime and
   popup on every read; `sp12-nfc plugin install`), plus the pen, charge-limit,
-  light-sensor and IR-camera helpers shipped in `sp12-flex-tools`.
+  light-sensor and IR-camera helpers shipped in `sp12-flex-tools`, and the
+  Omarchy hook `omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages`.
 - `isp/` — hardware ISP (IPU7.5 PSYS) userspace: patches for Intel's camera HAL
   and `icamerasrc`, sensor configs, the tools that convert the Windows graph
   settings, and the build scripts for the local `sp12-camera-hal` package.
@@ -62,7 +63,9 @@ needs 7.4).
   ISP and automatic framing; the HAL package is built locally and never
   published), `sp12-ish-firmware` (private, see below).
   `bluez-sp12` and `pipewire-libcamera-sp12` track Arch's exact versions:
-  rebuild them when Arch updates bluez or pipewire.
+  rebuild them when Arch updates bluez or pipewire. `limine`, libcamera,
+  `pipewire-libcamera` and bluez are held with `IgnorePkg` (next section), so
+  pacman reports Arch's newer versions as ignored until they are rebuilt here.
 - `iso/` — builds an Omarchy ISO with all of the above in its offline mirror
   (`build-sp12-iso.sh`, on top of the official omarchy-iso build).
 - `limine/` — the Limine/PicoEFI fixes, debugging patches, the Project Mu QEMU
@@ -81,6 +84,20 @@ sudo ./install-ish-firmware.sh extracted/SurfaceUpdate/ishheciextension/FwImage/
 sudo reboot
 sudo sp12-flex-pair                   # optional: pair the Flex Keyboard for detached use
 ```
+
+## Omarchy: keep the patched builds
+
+`omarchy refresh pacman` (run by channel switches and `omarchy reinstall`)
+rewrites `/etc/pacman.conf` and runs `pacman -Syyuu`, which would replace our
+builds with Arch's, and stock Limine does not boot this machine. Install the
+hook that holds them, and run it once for the current config:
+
+```sh
+omarchy hook install pre-refresh-pacman /usr/share/sp12/omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages
+~/.config/omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages
+```
+
+If Limine was replaced anyway, `docs/limine.md` has the recovery.
 
 ## Omarchy ISO
 

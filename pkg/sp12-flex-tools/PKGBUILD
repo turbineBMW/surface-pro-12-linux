@@ -9,9 +9,9 @@
 # Sources: ../../userspace.
 
 pkgname=sp12-flex-tools
-pkgver=1.34
+pkgver=1.35
 pkgrel=1
-pkgdesc="Surface Pro 12 (Intel): Flex Keyboard Bluetooth OOB pairing, reconnect-on-detach, camera ISP default, battery charge limit, keyboard wake, IR camera wiring, ambient light stream, NFC reader, power-saver extras"
+pkgdesc="Surface Pro 12 (Intel): Flex Keyboard Bluetooth OOB pairing, reconnect-on-detach, camera ISP default, battery charge limit, keyboard wake, IR camera wiring, ambient light stream, NFC reader, power-saver extras, package hold for Omarchy refreshes"
 arch=('any')
 license=('MIT')
 options=('!debug')
@@ -67,6 +67,10 @@ package() {
 		"${pkgdir}/usr/share/sp12/omarchy/plugins/sp12.nfc/manifest.json"
 	install -Dm644 "$u/omarchy/plugins/sp12.nfc/Service.qml" \
 		"${pkgdir}/usr/share/sp12/omarchy/plugins/sp12.nfc/Service.qml"
+	# Holds our patched builds through `omarchy refresh pacman`; installed per
+	# user with `omarchy hook install pre-refresh-pacman <this file>`.
+	install -Dm755 "$u/omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages" \
+		"${pkgdir}/usr/share/sp12/omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages"
 	install -Dm644 "$u/usr/lib/modprobe.d/sp12-display.conf" \
 		"${pkgdir}/usr/lib/modprobe.d/sp12-display.conf"
 	install -Dm644 "$u/usr/share/libalpm/hooks/90-sp12-display-initramfs.hook" \
