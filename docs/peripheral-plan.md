@@ -384,7 +384,10 @@ Results (2026-09-23):
 - **Bluetooth keyboard wake: done (2026-09-24, sp12-modules 1.14, bluez-sp12 5.87-2.3,
   tools 1.16).** A 5-min hands-off sleep with the keyboard connected saw no traffic
   (RTC wake). A spacebar press woke it at once (report `00 2c`).
-  - **bluez-sp12** (`pkg/bluez-sp12`, Arch's PKGBUILD + patch `0001`):
+  - **bluez-sp12** (`pkg/bluez-sp12`, Arch's PKGBUILD + patch `0001`; 5.88-1.1
+    since 2026-12-02, where hog-lib became `src/shared/hog.c` on
+    `bt_gatt_client`, so vendor reports pause by dropping their notify
+    registration instead of a raw CCC write):
     - `src/sleep.c` watches logind PrepareForSleep and holds a 300 ms delay
       inhibitor.
     - HoG (`suspend-sleep` replaces `suspend-none`) writes HID Control Point
@@ -1329,6 +1332,12 @@ cameras, IR, face unlock and the snoop fix all work.**
     version, or drop it once Arch's pipewire-libcamera links 0.8. Install
     order on a 0.7 system: `pacman -Rdd pipewire-libcamera`, install
     libcamera 0.8, build and install the plugin.
+    - 2026-12-02: rebuilt at PipeWire 1.6.12, which carries the 0.8 fix
+      itself (patch dropped). To build it before libcamera 0.8 is installed,
+      unpack the libcamera and libcamera-ipa 0.8 packages into a sysroot, set
+      `prefix=` in its `.pc` files to that sysroot, and run makepkg with
+      `PKG_CONFIG_PATH`/`LIBRARY_PATH` pointing there. Then libcamera and the
+      plugin install in one `pacman -U`, with no `-Rdd`.
   - ~~The IR sensor makes libcamera log "Unable to set controls: Permission
     denied" before it's skipped~~: fixed in libcamera-sp12 0.8.0-1.2
     (2026-11-06). Cause: for the VD55G0, our vd55g1 patch makes the controls

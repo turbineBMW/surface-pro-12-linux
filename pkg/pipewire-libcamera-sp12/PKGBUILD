@@ -1,5 +1,7 @@
 # PipeWire's libcamera plugin rebuilt against libcamera 0.8 (libcamera-sp12
 # 0.8.0-1.x), until Arch ships libcamera 0.8 and a pipewire built against it.
+# Since 1.6.12 the plugin source supports 0.8 itself (the backport this package
+# used to carry is upstream), so this is a plain rebuild.
 # Only the SPA plugin is built: every other feature is disabled, and the rest
 # of PipeWire stays Arch's. Derived from Arch's pipewire PKGBUILD (David Runge,
 # Jan Alexander Steffens).
@@ -8,11 +10,12 @@
 # pipewire= dependency follow Arch's pipewire. When Arch moves pipewire to a
 # new version, pacman stops on this dependency: rebuild with the new pkgver
 # (and its b2sum), or drop this package once Arch's pipewire-libcamera links
-# libcamera.so.0.8.
+# libcamera.so.0.8. Held with IgnorePkg (userspace/omarchy/hooks/
+# pre-refresh-pacman.d/sp12-hold-packages) like libcamera, which it must match.
 
 pkgname=pipewire-libcamera
 epoch=1
-pkgver=1.6.9
+pkgver=1.6.12
 _archrel=1
 pkgrel=$_archrel.1
 pkgdesc="Low-latency audio/video router and processor - Libcamera support (built against libcamera 0.8)"
@@ -33,15 +36,8 @@ makedepends=(
 )
 source=(
   "git+https://gitlab.freedesktop.org/pipewire/pipewire.git#tag=$pkgver"
-  0001-spa-libcamera-device-0.8-compatibility.patch
 )
-b2sums=('85867001aac9e81a015eb042bc4766cbb6c1755a809d4fdbd838bf5433596648d222f5afb88c9a06786c76901f32a270c6cf5499fa7e2f29890357293fd5d6f7'
-        SKIP)
-
-prepare() {
-  cd pipewire
-  patch -Np1 < ../0001-spa-libcamera-device-0.8-compatibility.patch
-}
+b2sums=('2763249fa5180ea2deb65959586733abfd19b3f36c0d7e17f5f686dd9331c45f10cf9252c72dc1ed4d51d14f5476be61d2a598a6200a82f1c996f39ea417c081')
 
 build() {
   local meson_options=(

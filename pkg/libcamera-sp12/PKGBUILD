@@ -7,7 +7,9 @@
 # Derived from Arch's libcamera PKGBUILD (David Runge, Carl Smedstad); builds
 # only libcamera, libcamera-ipa and libcamera-tools, without docs, Qt,
 # GStreamer or Python bindings.
-# pkgrel 1.x ranks above Arch's 0.8.0-1; any newer Arch release supersedes it.
+# Held with IgnorePkg (userspace/omarchy/hooks/pre-refresh-pacman.d/
+# sp12-hold-packages): Arch ships 0.7.2, which `omarchy refresh pacman` (-Syyuu)
+# would downgrade to. When Arch moves past 0.8.0, rebuild on its version.
 
 pkgbase=libcamera
 pkgname=(
