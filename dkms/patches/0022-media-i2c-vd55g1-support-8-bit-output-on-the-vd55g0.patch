@@ -5,9 +5,11 @@ the power-on RAW10 output. When the pad format is Y8_1X8, program
 FORMAT_CTRL and OIF_IMG_CTRL for RAW8 after the table, as on the VD55G1.
 The firmware accepts it (tested on the Surface Pro 12 Intel, 644x604).
 ---
+diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
+index 46f3ffc793ac..42caedfb06a0 100644
 --- a/drivers/media/i2c/vd55g1.c
 +++ b/drivers/media/i2c/vd55g1.c
-@@ -1200,7 +1200,7 @@ static void vd55g1_grab_ctrls(struct vd55g1 *sensor, bool enable)
+@@ -1232,7 +1232,7 @@ static void vd55g1_grab_ctrls(struct vd55g1 *sensor, bool enable)
   * VD55G0: apply the Windows camx configuration verbatim (clock tree, MIPI
   * rate, geometry, firmware AE) and start streaming with the camx handshake.
   */
@@ -16,7 +18,7 @@ The firmware accepts it (tested on the Surface Pro 12 Intel, 644x604).
  {
  	unsigned int i;
  	int ret;
-@@ -1214,6 +1214,17 @@ static int vd55g0_enable_streams(struct vd55g1 *sensor)
+@@ -1246,6 +1246,17 @@ static int vd55g0_enable_streams(struct vd55g1 *sensor)
  		vd55g1_write(sensor, CCI_REG8(vd55g0_win_config[i].addr),
  			     vd55g0_win_config[i].val, &ret);
  
@@ -34,10 +36,10 @@ The firmware accepts it (tested on the Surface Pro 12 Intel, 644x604).
  	/* Apply the current V4L2 exposure/gain control values */
  	vd55g1_write(sensor, VD55G0_REG_COARSE_EXPOSURE,
  		     sensor->expo_ctrl->val, &ret);
-@@ -1279,7 +1290,7 @@ static int vd55g1_enable_streams(struct v4l2_subdev *sd,
+@@ -1311,7 +1322,7 @@ static int vd55g1_enable_streams(struct v4l2_subdev *sd,
  	int ret;
  
- 	if (sensor->id == VD55G1_MODEL_ID_VD55G0)
+ 	if (sensor->version->id == VD55G1_MODEL_ID_VD55G0)
 -		return vd55g0_enable_streams(sensor);
 +		return vd55g0_enable_streams(sensor, format->code);
  
