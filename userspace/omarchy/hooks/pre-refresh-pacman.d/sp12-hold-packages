@@ -1,0 +1,42 @@
+#!/bin/bash
+# Surface Pro 12: keep our patched builds (surface-pro-12-linux, pkg/).
+# `omarchy refresh pacman` (channel switches, `omarchy reinstall`) rewrites
+# /etc/pacman.conf and runs `pacman -Syyuu`, which would replace them with
+# Arch's builds:
+#   limine               stock Limine freezes on this firmware (no boot)
+#   libcamera*           SP12 sensor support, tuning, binning, NR, lens shading
+#   pipewire-libcamera   PipeWire's camera plugin linked against libcamera 0.8
+#   bluez*               HID suspend and paused notifications over sleep
+# This hook runs after the new config is written and before that update, and
+# holds them with IgnorePkg (for every later update too): rebuild them from
+# pkg/ to update them.
+#
+# Install: omarchy hook install pre-refresh-pacman \
+#            /usr/share/sp12/omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages
+# then run it once to hold them in the current config.
+
+CONF=${SP12_PACMAN_CONF:-/etc/pacman.conf}
+MARK="# sp12: hold the Surface Pro 12 builds (pre-refresh-pacman hook sp12-hold-packages)"
+PKGS="limine libcamera libcamera-ipa libcamera-tools pipewire-libcamera bluez bluez-libs bluez-utils"
+LINE="IgnorePkg = $PKGS"
+
+# Already in place, exactly once.
+if [[ $(grep -cxF "$MARK" "$CONF") == 1 && $(grep -A1 -xF "$MARK" "$CONF" | tail -n1) == "$LINE" ]]; then
+  exit 0
+fi
+
+run=()
+if [[ ! -w $CONF ]]; then
+  run=(sudo)
+  [[ -n ${SUDO_ASKPASS:-} ]] && run=(env ASKPASS_REASON="Add the Surface Pro 12 IgnorePkg line ($PKGS) to $CONF so the package refresh keeps our patched builds" sudo -A)
+fi
+
+# Drop older copies of the block (any marker line and the line after it, and
+# the limine-only line of this hook's first version), then add the block
+# right after [options].
+"${run[@]}" sed -i \
+  -e '/^# sp12: hold the Surface Pro 12 builds/{N;d}' \
+  -e '/^IgnorePkg = limine$/d' \
+  -e "0,/^\[options\]/s||[options]\n$MARK\n$LINE|" \
+  "$CONF"
+echo "sp12: holding $PKGS (IgnorePkg in $CONF)"
