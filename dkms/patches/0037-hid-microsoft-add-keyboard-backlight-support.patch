@@ -1,0 +1,459 @@
+From 39e3da05287012f709ea8d38b2d3e3a6b993e30d Mon Sep 17 00:00:00 2001
+From: Brandon Williams <turbine.bmw@gmail.com>
+Date: Wed, 11 Nov 2026 05:58:15 -0500
+Subject: [PATCH] HID: microsoft: add keyboard backlight support for the
+ Surface Pro Flex Keyboard
+
+The Surface Pro Flex Keyboard, attached through the Surface Aggregator
+Module (bus 0x19, 045e:0c8b), reports a Consumer Keyboard Backlight
+collection (usage page 0x0c, usage 0x07) as defined in HUTRR117 and
+Microsoft's keyboard backlight implementation guide:
+
+  - Set Level (0x7b), output report 213, logical range 0..12
+  - Set Level (0x7b), feature report 214, the current level
+  - Level Suggestion (0x517), feature report 213, here 0, 3, 6, 12
+  - Next Level (0x515), input report 213, the backlight key
+
+Nothing in the kernel uses these, so the backlight is not visible to
+userspace: UPower and the desktop can neither read nor set it.
+
+Register a :white:kbd_backlight LED for keyboards that have a Set Level
+output in this collection. The LED sets the level with the output report
+and reads it back with the feature report when there is one. When the
+host has not set a level the keyboard steps through the suggestions by
+itself on Next Level, so on Next or Previous Level read the new level
+back and report it through brightness_hw_changed.
+
+On resume and reset_resume, check that the keyboard still has the level
+from before the sleep and set it again if not. The check repeats every
+500 ms for up to 5 s until the level reads back twice in a row, since the
+Surface Aggregator only signals display-on to the EC from its .complete
+callback, after the HID devices have resumed. A press of the backlight
+key ends it.
+
+The collection is standard, so the code looks only at the usages; the
+device table entry just enables it for this keyboard.
+
+Tested on a Surface Pro 12th Edition (Intel) with the keyboard attached:
+the LED reads 12/12, brightnessctl and UPower set it (3, then 12) without
+root, and three presses of the backlight key show up as
+brightness_hw_changed 0, 3, 6 within 100 ms, with UPower emitting
+BrightnessChangedWithSource(..., 'internal') for each. Over s2idle and
+over hibernation the keyboard kept its level (12 read back at once, no
+write needed).
+
+Assisted-by: Claude Opus 5.5
+---
+Rebased for kernels before 7.4, whose hid-microsoft.c still has
+ms_init_ff()/ms_remove_ff().
+
+--- a/drivers/hid/hid-ids.h
++++ b/drivers/hid/hid-ids.h
+@@ -1039,6 +1039,7 @@
+ #define USB_DEVICE_ID_MS_TYPE_COVER_2    0x07a9
+ #define USB_DEVICE_ID_MS_POWER_COVER     0x07da
+ #define USB_DEVICE_ID_MS_SURFACE3_COVER		0x07de
++#define USB_DEVICE_ID_MS_SURFACE_PRO_FLEX_KEYBOARD	0x0c8b
+ /*
+  * For a description of the Xbox controller models, refer to:
+  * https://en.wikipedia.org/wiki/Xbox_Wireless_Controller#Summary
+--- a/drivers/hid/hid-microsoft.c
++++ b/drivers/hid/hid-microsoft.c
+@@ -15,7 +15,11 @@
+ #include <linux/device.h>
+ #include <linux/input.h>
+ #include <linux/hid.h>
++#include <linux/leds.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
+ 
+ #include "hid-ids.h"
+ 
+@@ -27,6 +31,9 @@
+ #define MS_DUPLICATE_USAGES	BIT(5)
+ #define MS_SURFACE_DIAL		BIT(6)
+ #define MS_QUIRK_FF		BIT(7)
++#define MS_KBD_BACKLIGHT	BIT(8)
++
++struct ms_kbd_backlight;
+ 
+ struct ms_data {
+ 	unsigned long quirks;
+@@ -35,6 +42,7 @@
+ 	__u8 strong;
+ 	__u8 weak;
+ 	void *output_report_dmabuf;
++	struct ms_kbd_backlight *kbd_backlight;
+ };
+ 
+ #define XB1S_FF_REPORT		3
+@@ -219,6 +227,310 @@
+ 	return 0;
+ }
+ 
++/*
++ * Consumer Keyboard Backlight collection (HUTRR117, see also Microsoft's
++ * "Keyboard Backlight Implementation Guide"). Set Level is an output report
++ * and, optionally, a feature report that returns the current level. Next and
++ * Previous Level are buttons. The keyboard changes the level for them on its
++ * own when the host has not taken over, so the level is read back afterwards.
++ */
++#define HID_CP_KBD_BACKLIGHT			0x000c0007
++#define HID_CP_KBD_BACKLIGHT_SET_LEVEL		0x000c007b
++#define HID_CP_KBD_BACKLIGHT_NEXT_LEVEL		0x000c0515
++#define HID_CP_KBD_BACKLIGHT_PREVIOUS_LEVEL	0x000c0516
++
++#define MS_KBD_BACKLIGHT_POLL_MS	100
++#define MS_KBD_BACKLIGHT_POLL_TRIES	5
++#define MS_KBD_BACKLIGHT_RESTORE_MS	500
++#define MS_KBD_BACKLIGHT_RESTORE_TRIES	10
++
++struct ms_kbd_backlight {
++	struct led_classdev cdev;
++	struct hid_device *hdev;
++	struct hid_field *set_level;	/* output */
++	unsigned int set_level_idx;
++	struct hid_field *cur_level;	/* feature, optional */
++	unsigned int cur_level_idx;
++	struct mutex lock;		/* report I/O */
++	struct delayed_work refresh;
++	unsigned int refresh_tries;
++	struct delayed_work restore;
++	unsigned int restore_level;
++	unsigned int restore_tries;
++	unsigned int restore_ok;
++	bool restore_cancel;
++};
++
++static struct hid_field *ms_kbd_backlight_field(struct hid_device *hdev,
++						unsigned int type,
++						unsigned int *idx)
++{
++	struct hid_field *field;
++	unsigned int i;
++
++	field = hid_find_field(hdev, type, HID_CP_KBD_BACKLIGHT,
++			       HID_CP_KBD_BACKLIGHT_SET_LEVEL);
++	if (!field)
++		return NULL;
++
++	for (i = 0; i < field->maxusage; i++) {
++		if (field->usage[i].hid == HID_CP_KBD_BACKLIGHT_SET_LEVEL)
++			break;
++	}
++
++	if (i >= field->report_count || field->report_size > 32)
++		return NULL;
++
++	*idx = i;
++	return field;
++}
++
++static int ms_kbd_backlight_write(struct ms_kbd_backlight *kbl,
++				  unsigned int level)
++{
++	struct hid_report *report = kbl->set_level->report;
++	u8 *buf;
++	int ret;
++
++	buf = hid_alloc_report_buf(report, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	mutex_lock(&kbl->lock);
++	ret = hid_set_field(kbl->set_level, kbl->set_level_idx, level);
++	if (!ret) {
++		hid_output_report(report, buf);
++		ret = hid_hw_raw_request(kbl->hdev, report->id, buf,
++					 hid_report_len(report),
++					 HID_OUTPUT_REPORT, HID_REQ_SET_REPORT);
++	}
++	mutex_unlock(&kbl->lock);
++
++	kfree(buf);
++	return ret < 0 ? ret : 0;
++}
++
++static int ms_kbd_backlight_read(struct ms_kbd_backlight *kbl)
++{
++	struct hid_field *field = kbl->cur_level;
++	struct hid_report *report = field->report;
++	unsigned int offset = field->report_offset +
++			      kbl->cur_level_idx * field->report_size;
++	u32 len = hid_report_len(report);
++	u8 *buf;
++	int ret;
++
++	buf = hid_alloc_report_buf(report, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	mutex_lock(&kbl->lock);
++	ret = hid_hw_raw_request(kbl->hdev, report->id, buf, len,
++				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
++	mutex_unlock(&kbl->lock);
++
++	if (ret >= 0 && ret < len)
++		ret = -EIO;
++	if (ret >= 0) {
++		ret = hid_field_extract(kbl->hdev, buf + (report->id ? 1 : 0),
++					offset, field->report_size);
++		ret = min_t(int, ret, kbl->cdev.max_brightness);
++	}
++
++	kfree(buf);
++	return ret;
++}
++
++static int ms_kbd_backlight_set(struct led_classdev *cdev,
++				enum led_brightness value)
++{
++	struct ms_kbd_backlight *kbl =
++		container_of(cdev, struct ms_kbd_backlight, cdev);
++
++	return ms_kbd_backlight_write(kbl, value);
++}
++
++static enum led_brightness ms_kbd_backlight_get(struct led_classdev *cdev)
++{
++	struct ms_kbd_backlight *kbl =
++		container_of(cdev, struct ms_kbd_backlight, cdev);
++	int ret;
++
++	ret = ms_kbd_backlight_read(kbl);
++	return ret < 0 ? cdev->brightness : ret;
++}
++
++/* The keyboard changed the level on its own; pick up the new one. */
++static void ms_kbd_backlight_refresh(struct work_struct *work)
++{
++	struct ms_kbd_backlight *kbl =
++		container_of(to_delayed_work(work), struct ms_kbd_backlight,
++			     refresh);
++	int level;
++
++	level = ms_kbd_backlight_read(kbl);
++	if (level < 0)
++		return;
++
++	if (level == kbl->cdev.brightness) {
++		unsigned long delay = msecs_to_jiffies(MS_KBD_BACKLIGHT_POLL_MS);
++
++		if (--kbl->refresh_tries)
++			schedule_delayed_work(&kbl->refresh, delay);
++		return;
++	}
++
++	kbl->cdev.brightness = level;
++	led_classdev_notify_brightness_hw_changed(&kbl->cdev, level);
++}
++
++/*
++ * Set the level from before the sleep again. After a restore from hibernation
++ * the keyboard has been without power and comes back at level 0, and a level
++ * set while the system is still resuming does not hold. So check the level for
++ * a few seconds and set it again until it reads back twice in a row. A press
++ * of the backlight key stops this.
++ */
++static void ms_kbd_backlight_restore(struct work_struct *work)
++{
++	struct ms_kbd_backlight *kbl =
++		container_of(to_delayed_work(work), struct ms_kbd_backlight,
++			     restore);
++	unsigned int level = kbl->restore_level;
++	int ret;
++
++	if (READ_ONCE(kbl->restore_cancel))
++		return;
++
++	if (kbl->cur_level) {
++		ret = ms_kbd_backlight_read(kbl);
++		hid_dbg(kbl->hdev, "backlight restore: level %d, want %u\n",
++			ret, level);
++		if (ret == level) {
++			if (++kbl->restore_ok >= 2)
++				goto done;
++			goto again;
++		}
++	}
++
++	kbl->restore_ok = 0;
++	ret = ms_kbd_backlight_write(kbl, level);
++	hid_dbg(kbl->hdev, "backlight restore: set %u: %d\n", level, ret);
++	if (!ret && !kbl->cur_level)
++		goto done;
++
++again:
++	if (--kbl->restore_tries) {
++		schedule_delayed_work(&kbl->restore,
++				      msecs_to_jiffies(MS_KBD_BACKLIGHT_RESTORE_MS));
++		return;
++	}
++
++	hid_warn(kbl->hdev, "failed to restore keyboard backlight level %u\n",
++		 level);
++	return;
++
++done:
++	kbl->cdev.brightness = level;
++}
++
++static int ms_kbd_backlight_event(struct ms_kbd_backlight *kbl,
++				  struct hid_usage *usage, __s32 value)
++{
++	if (usage->hid != HID_CP_KBD_BACKLIGHT_NEXT_LEVEL &&
++	    usage->hid != HID_CP_KBD_BACKLIGHT_PREVIOUS_LEVEL)
++		return 0;
++
++	if (value)
++		WRITE_ONCE(kbl->restore_cancel, true);
++
++	if (value && kbl->cur_level) {
++		kbl->refresh_tries = MS_KBD_BACKLIGHT_POLL_TRIES;
++		mod_delayed_work(system_wq, &kbl->refresh,
++				 msecs_to_jiffies(MS_KBD_BACKLIGHT_POLL_MS));
++	}
++
++	return 1;
++}
++
++static int ms_kbd_backlight_init(struct hid_device *hdev, struct ms_data *ms)
++{
++	struct ms_kbd_backlight *kbl;
++	int ret;
++
++	kbl = devm_kzalloc(&hdev->dev, sizeof(*kbl), GFP_KERNEL);
++	if (!kbl)
++		return -ENOMEM;
++
++	kbl->set_level = ms_kbd_backlight_field(hdev, HID_OUTPUT_REPORT,
++						&kbl->set_level_idx);
++	if (!kbl->set_level)
++		return -ENODEV;
++
++	if (kbl->set_level->logical_minimum != 0 ||
++	    kbl->set_level->logical_maximum <= 0)
++		return -EINVAL;
++
++	kbl->cur_level = ms_kbd_backlight_field(hdev, HID_FEATURE_REPORT,
++						&kbl->cur_level_idx);
++
++	kbl->hdev = hdev;
++	mutex_init(&kbl->lock);
++	INIT_DELAYED_WORK(&kbl->refresh, ms_kbd_backlight_refresh);
++	INIT_DELAYED_WORK(&kbl->restore, ms_kbd_backlight_restore);
++
++	kbl->cdev.name = ":white:" LED_FUNCTION_KBD_BACKLIGHT;
++	kbl->cdev.max_brightness = kbl->set_level->logical_maximum;
++	kbl->cdev.brightness_set_blocking = ms_kbd_backlight_set;
++	if (kbl->cur_level)
++		kbl->cdev.brightness_get = ms_kbd_backlight_get;
++	kbl->cdev.flags = LED_HW_PLUGGABLE | LED_RETAIN_AT_SHUTDOWN |
++			  LED_BRIGHT_HW_CHANGED;
++
++	ret = led_classdev_register(&hdev->dev, &kbl->cdev);
++	if (ret)
++		return ret;
++
++	ms->kbd_backlight = kbl;
++	return 0;
++}
++
++static void ms_kbd_backlight_remove(struct ms_kbd_backlight *kbl)
++{
++	disable_delayed_work_sync(&kbl->refresh);
++	disable_delayed_work_sync(&kbl->restore);
++	led_classdev_unregister(&kbl->cdev);
++}
++
++static int ms_suspend(struct hid_device *hdev, pm_message_t message)
++{
++	struct ms_data *ms = hid_get_drvdata(hdev);
++	struct ms_kbd_backlight *kbl = ms->kbd_backlight;
++
++	if (kbl) {
++		cancel_delayed_work_sync(&kbl->refresh);
++		cancel_delayed_work_sync(&kbl->restore);
++	}
++
++	return 0;
++}
++
++static int ms_resume(struct hid_device *hdev)
++{
++	struct ms_data *ms = hid_get_drvdata(hdev);
++	struct ms_kbd_backlight *kbl = ms->kbd_backlight;
++
++	if (kbl) {
++		kbl->restore_level = kbl->cdev.brightness;
++		kbl->restore_tries = MS_KBD_BACKLIGHT_RESTORE_TRIES;
++		kbl->restore_ok = 0;
++		WRITE_ONCE(kbl->restore_cancel, false);
++		schedule_delayed_work(&kbl->restore, 0);
++	}
++
++	return 0;
++}
++
+ static int ms_event(struct hid_device *hdev, struct hid_field *field,
+ 		struct hid_usage *usage, __s32 value)
+ {
+@@ -226,6 +538,10 @@
+ 	unsigned long quirks = ms->quirks;
+ 	struct input_dev *input;
+ 
++	if (ms->kbd_backlight &&
++	    ms_kbd_backlight_event(ms->kbd_backlight, usage, value))
++		return 1;
++
+ 	if (!(hdev->claimed & HID_CLAIMED_INPUT) || !field->hidinput ||
+ 			!usage->type)
+ 		return 0;
+@@ -399,6 +715,12 @@
+ 	if (ret)
+ 		hid_err(hdev, "could not initialize ff, continuing anyway");
+ 
++	if (quirks & MS_KBD_BACKLIGHT) {
++		ret = ms_kbd_backlight_init(hdev, ms);
++		if (ret)
++			hid_warn(hdev, "no keyboard backlight: %d\n", ret);
++	}
++
+ 	return 0;
+ err_free:
+ 	return ret;
+@@ -406,6 +728,11 @@
+ 
+ static void ms_remove(struct hid_device *hdev)
+ {
++	struct ms_data *ms = hid_get_drvdata(hdev);
++
++	if (ms->kbd_backlight)
++		ms_kbd_backlight_remove(ms->kbd_backlight);
++
+ 	hid_hw_stop(hdev);
+ 	ms_remove_ff(hdev);
+ }
+@@ -442,6 +769,10 @@
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_MICROSOFT, USB_DEVICE_ID_MS_COMFORT_KEYBOARD),
+ 		.driver_data = MS_ERGONOMY},
+ 
++	{ HID_DEVICE(BUS_HOST, HID_GROUP_ANY, USB_VENDOR_ID_MICROSOFT,
++		     USB_DEVICE_ID_MS_SURFACE_PRO_FLEX_KEYBOARD),
++		.driver_data = MS_KBD_BACKLIGHT },
++
+ 	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_MICROSOFT, USB_DEVICE_ID_MS_PRESENTER_8K_BT),
+ 		.driver_data = MS_PRESENTER },
+ 	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_MICROSOFT, 0x091B),
+@@ -472,6 +803,9 @@
+ 	.event = ms_event,
+ 	.probe = ms_probe,
+ 	.remove = ms_remove,
++	.suspend = pm_ptr(ms_suspend),
++	.resume = pm_ptr(ms_resume),
++	.reset_resume = pm_ptr(ms_resume),
+ };
+ module_hid_driver(ms_driver);
+ 

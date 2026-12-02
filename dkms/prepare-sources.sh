@@ -58,7 +58,7 @@ else
 fi
 
 here=$(pwd)
-rm -rf src surface bluetooth input nfc media bridge isys power
+rm -rf src surface bluetooth input nfc media bridge isys power hid
 mkdir src
 if [ -f "$here/cache/$tag.tar.gz" ]; then
 	echo "prepare-sources: using cached $tag"
@@ -71,7 +71,8 @@ else
 		/drivers/media/i2c/Kconfig /drivers/media/i2c/Makefile \
 		/drivers/media/pci/intel/ipu-bridge.c /drivers/staging/media/ipu7/ \
 		/drivers/media/pci/intel/ipu6/ \
-		/drivers/power/supply/surface_battery.c /drivers/power/supply/surface_charger.c
+		/drivers/power/supply/surface_battery.c /drivers/power/supply/surface_charger.c \
+		/drivers/hid/hid-microsoft.c /drivers/hid/hid-ids.h
 	fetched=
 	for repo in $repos; do
 		echo "prepare-sources: fetching $tag from $repo"
@@ -167,4 +168,9 @@ fi
 mkdir power
 cp src/drivers/power/supply/surface_battery.c src/drivers/power/supply/surface_charger.c power/
 echo 'obj-m += surface_battery.o surface_charger.o' > power/Kbuild
+
+# Flex Keyboard backlight (LED class device).
+mkdir hid
+cp src/drivers/hid/hid-microsoft.c src/drivers/hid/hid-ids.h hid/
+echo 'obj-m += hid-microsoft.o' > hid/Kbuild
 rm -rf src

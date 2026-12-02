@@ -1416,6 +1416,34 @@ cameras, IR, face unlock and the snoop fix all work.**
     from the pen holder relayed by the keyboard). `sp12-pen-pair` now runs
     `bluetoothctl wake <pen> off` after pairing: the pen's link drops at suspend
     and a click reconnects it after resume. The keyboard keeps WakeAllowed.
+- **Keyboard backlight: done (2026-11-11, sp12-modules 1.22).** The attached
+  keyboard (SSAM HID `045e:0c8b`) has the standard Consumer Keyboard Backlight
+  collection (page `0x0c`, usage `0x07`; HUTRR117, Microsoft's "Keyboard
+  Backlight Implementation Guide"): Set Level `0x7b` as output report 213
+  (0..12) and feature report 214 (current level), Level Suggestion `0x517`
+  (feature 213: 0, 3, 6, 12) and Next Level `0x515` (input 213, the key).
+  Detached over Bluetooth (`045e:0c7a`) there is no backlight usage.
+  - The keyboard steps through the levels itself on the key (the host never
+    takes over), and the feature report always returns the true level.
+  - DKMS `0037` (`hid-microsoft`): LED `:white:kbd_backlight`, max 12. Set with
+    the output report, read with the feature report; on Next/Previous Level it
+    reads the new level back and reports `brightness_hw_changed`, so UPower
+    emits `BrightnessChangedWithSource(..., 'internal')` for an OSD. On resume
+    it checks the level and sets it again only if it changed (500 ms checks for
+    up to 5 s; `hid_dbg` "backlight restore" lines). `systemd-backlight` picks
+    the LED up at boot and on re-attach. Kernels before 7.4 get a rebased copy
+    in `patches/` (their `hid-microsoft.c` still has `ms_init_ff()`).
+  - Over s2idle (twice) and hibernation the keyboard kept its level: the resume
+    check read it back at once and wrote nothing. The original "dark after
+    resume" report is not reproduced yet.
+  - **Omarchy's sleep hook** (`/usr/lib/systemd/system-sleep/keyboard-backlight`,
+    copied from `omarchy-settings`) sets every `*kbd_backlight*` LED to 0 before
+    hibernation (an ASUS S4 hang workaround) and never sets it back, so with the
+    LED in place the keyboard came back dark after every hibernation. The fix
+    is `brightnessctl -s ... set 0` before and `brightnessctl -r` after, applied
+    by hand to the installed copy (Omarchy's migration keeps a root-owned local
+    edit); worth sending to Omarchy, since it affects every laptop with a
+    keyboard backlight LED.
 - The upstream submissions under Post-work. `0008` is committed in `~/Projects/linux-tabletsw`
   and waits for the user's sign-off.
 
@@ -1432,3 +1460,7 @@ cameras, IR, face unlock and the snoop fix all work.**
 - **IMX681 driver fixes** (`0012`–`0015`) as review comments on linux-surface/kernel#176.
 - `0006` PN560 GPIO roles (with a working tag read) and `0005` (zR-JB's, confirm it's
   merged).
+- **Keyboard backlight (`0037`):** linux-input (hid tree), `hid-microsoft`. Open
+  questions for review: generic support in hid-input/hid-generic instead (the
+  collection is standard), and whether the resume check earns its place given
+  the keyboard kept its level in every test.
