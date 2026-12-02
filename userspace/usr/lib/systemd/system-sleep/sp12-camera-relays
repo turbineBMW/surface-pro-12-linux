@@ -1,0 +1,32 @@
+#!/bin/sh
+# Stop the hardware-ISP camera relays before any sleep and start them again
+# on resume.
+#
+# With a camera app open, PSYS refuses to suspend (psys_suspend() returns
+# -EBUSY while a graph is open), so the whole suspend is aborted and logind
+# keeps trying again with the lid closed. Each aborted attempt has already
+# suspended ISYS under the running stream, and the stream never comes back:
+# the HAL waits for frames forever, holds the ISP lock (the other camera
+# waits behind it) and needs SIGKILL to stop (seen 2026-11-12 with Gaze open).
+# A relay that is stopped first closes its graph cleanly. Apps that had the
+# camera open get frames again once they reopen it.
+S=/run/sp12/camera-relays
+case "$1" in
+pre)
+	mkdir -p /run/sp12
+	: > "$S"
+	for u in v4l2-relayd@sp12-front.service v4l2-relayd@sp12-rear.service; do
+		systemctl -q is-active "$u" || continue
+		echo "$u" >> "$S"
+		systemctl stop "$u"
+	done
+	;;
+post)
+	[ -s "$S" ] || exit 0
+	# --no-block: the sleep operation is still running and the relays wait
+	# for nothing of it.
+	systemctl start --no-block $(cat "$S")
+	rm -f "$S"
+	;;
+esac
+exit 0
