@@ -11,7 +11,7 @@
 pkgname=sp12-camera-hal
 # The HAL release (ipu7-camera-hal e5172cc, 2025-12-10).
 pkgver=2025.12.10
-pkgrel=13
+pkgrel=14
 pkgdesc="Intel IPU7 camera HAL and icamerasrc with the Surface Pro 12 configuration (hardware ISP)"
 arch=(x86_64)
 url="https://github.com/intel/ipu7-camera-hal"
@@ -107,6 +107,10 @@ PY
 	done
 	# Re-announces a loopback to PipeWire once its relay feeds it (drop-in).
 	install -Dm755 "$u/usr/lib/sp12/v4l2-relay-announce" "$pkgdir/usr/lib/sp12/v4l2-relay-announce"
+	# Stops the relays before sleep: a live ISP graph blocks suspend and
+	# wedges the camera.
+	install -Dm755 "$u/usr/lib/systemd/system-sleep/sp12-camera-relays" \
+		"$pkgdir/usr/lib/systemd/system-sleep/sp12-camera-relays"
 	install -Dm644 "$u/etc/modprobe.d/sp12-v4l2loopback.conf" \
 		"$pkgdir/usr/lib/modprobe.d/sp12-v4l2loopback.conf"
 	# The HAL keeps the AE/AWB state (AIQD) between camera opens in
