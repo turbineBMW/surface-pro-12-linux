@@ -21,9 +21,9 @@ Subject: media: ipu-bridge: add the Surface Pro 12 (Intel) cameras
  	IPU_SENSOR_CONFIG("SONY471A", 1, 200000000),
 +	/* Sony IMX681 */
 +	IPU_SENSOR_CONFIG("SONY0681", 1, 969600000),
+ 	/* Sony IMX471 (found on Lenovo X1 Carbon G14) */
+ 	IPU_SENSOR_CONFIG("TBE20A0", 1, 200000000),
  	/* Toshiba T4KA3 */
- 	IPU_SENSOR_CONFIG("XMCC0003", 1, 321468000),
- };
 @@ -134,6 +138,15 @@ static const struct dmi_system_id upside_down_sensor_dmi_ids[] = {
  		},
  		.driver_data = "OVTI02C1",

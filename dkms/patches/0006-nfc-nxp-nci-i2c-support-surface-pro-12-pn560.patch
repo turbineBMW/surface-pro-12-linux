@@ -12,6 +12,8 @@ VEN. With the default mapping the driver pulls the supply low as the
 Give the PN560 its own mapping: VEN as "enable", and the supply as an
 optional "power" GPIO held high while the driver is bound.
 ---
+diff --git a/drivers/nfc/nxp-nci/i2c.c b/drivers/nfc/nxp-nci/i2c.c
+index 92ce096e9b18..90a5ed0bc564 100644
 --- a/drivers/nfc/nxp-nci/i2c.c
 +++ b/drivers/nfc/nxp-nci/i2c.c
 @@ -272,10 +272,25 @@ static const struct acpi_gpio_mapping acpi_nxp_nci_gpios[] = {
@@ -63,11 +65,11 @@ optional "power" GPIO held high while the driver is bound.
  	r = nxp_nci_probe(phy, &client->dev, &i2c_phy_ops,
  			  NXP_NCI_I2C_MAX_PAYLOAD, &phy->ndev);
  	if (r < 0)
-@@ -365,6 +387,7 @@ static const struct acpi_device_id acpi_id[] = {
- 	{ "NXP1001" },
- 	{ "NXP1002" },
- 	{ "NXP7471" },
-+	{ "1FC93002", (kernel_ulong_t)acpi_nxp_nci_pn560_gpios },
+@@ -367,6 +389,7 @@ static const struct acpi_device_id acpi_id[] = {
+ 	{ .id = "NXP1001" },
+ 	{ .id = "NXP1002" },
+ 	{ .id = "NXP7471" },
++	{ .id = "1FC93002", .driver_data = (kernel_ulong_t)acpi_nxp_nci_pn560_gpios },
  	{ }
  };
  MODULE_DEVICE_TABLE(acpi, acpi_id);

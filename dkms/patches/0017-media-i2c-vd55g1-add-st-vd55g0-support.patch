@@ -13,9 +13,18 @@ Ported to 7.2 from surface-pro-11-linux (patches 0015 and 0017 of the
 Surface Pro 11 camera series); still carries that series' bring-up module
 parameters (power_hold_ms, scan_on_fail, addr_override, g0_exposure,
 g0_again).
+
+From 7.4 (and 7.3.6 stable) vd55g1 identifies the variant from a
+version table (model ID plus colour version, 7a1e5239ae63). The VD55G0 is
+a fourth, mono entry, and its colour version register is not read: its
+layout is unknown.
+
+[7.3 series: vd55g1_set_pad_fmt() takes no subdev context argument
+there, so the VD55G0 path calls it with three.]
 ---
 diff --git a/drivers/media/i2c/vd55g0-win.h b/drivers/media/i2c/vd55g0-win.h
 new file mode 100644
+index 000000000000..6ca0d9fbca91
 --- /dev/null
 +++ b/drivers/media/i2c/vd55g0-win.h
 @@ -0,0 +1,118 @@
@@ -138,17 +147,10 @@ new file mode 100644
 +
 +#endif /* __VD55G0_WIN_H */
 diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
+index e3939bb9bd44..f07fec02d295 100644
 --- a/drivers/media/i2c/vd55g1.c
 +++ b/drivers/media/i2c/vd55g1.c
-@@ -29,6 +29,7 @@
- 
- /* Register Map */
- #define VD55G1_REG_MODEL_ID				CCI_REG32_LE(0x0000)
-+#define VD55G1_MODEL_ID_VD55G0				0x53354730 /* Mono, IR */
- #define VD55G1_MODEL_ID_VD55G1				0x53354731 /* Mono */
- #define VD55G1_MODEL_ID_VD65G4				0x53354733 /* RGB */
- #define VD55G1_REG_REVISION				CCI_REG16_LE(0x0004)
-@@ -37,9 +38,34 @@
+@@ -33,9 +33,34 @@
  #define VD55G1_REG_FWPATCH_REVISION			CCI_REG16_LE(0x0012)
  #define VD55G1_REG_FWPATCH_START_ADDR			CCI_REG8(0x2000)
  #define VD55G1_REG_SYSTEM_FSM				CCI_REG8(0x001c)
@@ -183,17 +185,27 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  #define VD55G1_REG_BOOT					CCI_REG8(0x0200)
  #define VD55G1_BOOT_BOOT				1
  #define VD55G1_BOOT_PATCH_AND_BOOT			2
-@@ -138,7 +164,8 @@
+@@ -134,6 +159,7 @@
  #define VD55G1_MIPI_RATE_MAX				(1200 * MEGA)
  
- #define VD55G1_MODEL_ID_NAME(id) \
--	((id) == VD55G1_MODEL_ID_VD55G1 ? "vd55g1" : "vd65g4")
-+	((id) == VD55G1_MODEL_ID_VD55G1 ? "vd55g1" : \
-+	 (id) == VD55G1_MODEL_ID_VD55G0 ? "vd55g0" : "vd65g4")
+ enum vd55g1_model_id {
++	VD55G1_MODEL_ID_VD55G0 = 0x53354730, /* Mono, IR */
+ 	VD55G1_MODEL_ID_2 = 0x53354731,
+ 	VD55G1_MODEL_ID_3 = 0x53354733,
+ };
+@@ -165,6 +191,11 @@ static const struct vd55g1_version vd55g1_versions[] = {
+ 		.id    = VD55G1_MODEL_ID_3,
+ 		.color = VD55G1_COLOR_VERSION_BAYER,
+ 	},
++	{
++		.name  = "vd55g0",
++		.id    = VD55G1_MODEL_ID_VD55G0,
++		.color = VD55G1_COLOR_VERSION_MONO,
++	},
+ };
  
  static const u8 vd55g1_patch_array[] = {
- 	0x44, 0x03, 0x09, 0x02, 0xe6, 0x01, 0x42, 0x00, 0xea, 0x01, 0x42, 0x00,
-@@ -495,6 +522,20 @@ static const u32 vd55g1_mbus_formats_bayer[][4] = {
+@@ -522,6 +553,20 @@ static const u32 vd55g1_mbus_formats_bayer[][4] = {
  	},
  };
  
@@ -214,14 +226,14 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  static const struct vd55g1_mode vd55g1_supported_modes[] = {
  	{
  		.width = VD55G1_WIDTH,
-@@ -623,11 +664,35 @@ static unsigned int vd55g1_get_fmt_data_type(u32 code)
+@@ -650,6 +695,29 @@ static unsigned int vd55g1_get_fmt_data_type(u32 code)
  	}
  }
  
 +static const struct vd55g1_mode *vd55g1_get_modes(struct vd55g1 *sensor,
 +						  unsigned int *nb)
 +{
-+	if (sensor->id == VD55G1_MODEL_ID_VD55G0) {
++	if (sensor->version->id == VD55G1_MODEL_ID_VD55G0) {
 +		*nb = ARRAY_SIZE(vd55g0_supported_modes);
 +		return vd55g0_supported_modes;
 +	}
@@ -231,43 +243,36 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
 +
 +static unsigned int vd55g1_native_width(struct vd55g1 *sensor)
 +{
-+	return sensor->id == VD55G1_MODEL_ID_VD55G0 ? VD55G0_WIDTH :
-+						      VD55G1_WIDTH;
++	return sensor->version->id == VD55G1_MODEL_ID_VD55G0 ? VD55G0_WIDTH :
++							       VD55G1_WIDTH;
 +}
 +
 +static unsigned int vd55g1_native_height(struct vd55g1 *sensor)
 +{
-+	return sensor->id == VD55G1_MODEL_ID_VD55G0 ? VD55G0_HEIGHT :
-+						      VD55G1_HEIGHT;
++	return sensor->version->id == VD55G1_MODEL_ID_VD55G0 ? VD55G0_HEIGHT :
++							       VD55G1_HEIGHT;
 +}
 +
  static u32 vd55g1_get_fmt_code(struct vd55g1 *sensor, u32 code)
  {
- 	unsigned int i, j;
- 
--	if (sensor->id == VD55G1_MODEL_ID_VD55G1)
-+	/* Both VD55G1 and VD55G0 are monochrome: no Bayer adaptation */
-+	if (sensor->id != VD55G1_MODEL_ID_VD65G4)
- 		return code;
- 
- 	for (i = 0; i < ARRAY_SIZE(vd55g1_mbus_formats_bayer); i++) {
-@@ -751,7 +816,10 @@ static int vd55g1_poll_reg(struct vd55g1 *sensor, u32 reg, u8 poll_val,
+ 	u32 fallback_code;
+@@ -780,7 +848,10 @@ static int vd55g1_poll_reg(struct vd55g1 *sensor, u32 reg, u8 poll_val,
  
  static int vd55g1_wait_state(struct vd55g1 *sensor, int state, int *err)
  {
 -	return vd55g1_poll_reg(sensor, VD55G1_REG_SYSTEM_FSM, state, err);
-+	u32 reg = sensor->id == VD55G1_MODEL_ID_VD55G0 ?
++	u32 reg = sensor->version->id == VD55G1_MODEL_ID_VD55G0 ?
 +		  VD55G0_REG_SYSTEM_FSM : VD55G1_REG_SYSTEM_FSM;
 +
 +	return vd55g1_poll_reg(sensor, reg, state, err);
  }
  
  static int vd55g1_prepare_clock_tree(struct vd55g1 *sensor)
-@@ -833,6 +901,22 @@ static int vd55g1_update_expo_cluster(struct vd55g1 *sensor, bool is_auto)
+@@ -862,6 +933,22 @@ static int vd55g1_update_expo_cluster(struct vd55g1 *sensor, bool is_auto)
  						      VD55G1_EXP_MANUAL;
  	int ret = 0;
  
-+	if (sensor->id == VD55G1_MODEL_ID_VD55G0) {
++	if (sensor->version->id == VD55G1_MODEL_ID_VD55G0) {
 +		/* Manual only; commit the cluster atomically via group hold */
 +		vd55g1_write(sensor, VD55G0_REG_GROUP_HOLD, 1, &ret);
 +		if (sensor->expo_ctrl->is_new)
@@ -286,7 +291,7 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  	if (sensor->ae_ctrl->is_new)
  		vd55g1_write(sensor, VD55G1_REG_EXP_MODE(0), expo_state, &ret);
  
-@@ -886,10 +970,20 @@ static int vd55g1_read_expo_cluster(struct vd55g1 *sensor)
+@@ -915,10 +1002,20 @@ static int vd55g1_read_expo_cluster(struct vd55g1 *sensor)
  	u64 dgain = 0;
  	int ret = 0;
  
@@ -294,7 +299,7 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
 -		    &ret);
 -	vd55g1_read(sensor, VD55G1_REG_APPLIED_ANALOG_GAIN, &again, &ret);
 -	vd55g1_read(sensor, VD55G1_REG_APPLIED_DIGITAL_GAIN, &dgain, &ret);
-+	if (sensor->id == VD55G1_MODEL_ID_VD55G0) {
++	if (sensor->version->id == VD55G1_MODEL_ID_VD55G0) {
 +		/* No on-chip AE: the manual registers are the applied values */
 +		vd55g1_read(sensor, VD55G0_REG_COARSE_EXPOSURE, &exposure,
 +			    &ret);
@@ -311,7 +316,7 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  	if (ret)
  		return ret;
  
-@@ -1090,6 +1184,77 @@ static void vd55g1_grab_ctrls(struct vd55g1 *sensor, bool enable)
+@@ -1119,6 +1216,77 @@ static void vd55g1_grab_ctrls(struct vd55g1 *sensor, bool enable)
  	v4l2_ctrl_grab(sensor->hdr_ctrl, enable);
  }
  
@@ -389,33 +394,33 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  static int vd55g1_enable_streams(struct v4l2_subdev *sd,
  				 struct v4l2_subdev_state *state, u32 pad,
  				 u64 streams_mask)
-@@ -1101,6 +1266,9 @@ static int vd55g1_enable_streams(struct v4l2_subdev *sd,
+@@ -1130,6 +1298,9 @@ static int vd55g1_enable_streams(struct v4l2_subdev *sd,
  		v4l2_subdev_state_get_format(state, 0);
  	int ret;
  
-+	if (sensor->id == VD55G1_MODEL_ID_VD55G0)
++	if (sensor->version->id == VD55G1_MODEL_ID_VD55G0)
 +		return vd55g0_enable_streams(sensor);
 +
  	ret = pm_runtime_resume_and_get(sensor->dev);
  	if (ret < 0)
  		return ret;
-@@ -1159,6 +1327,9 @@ static int vd55g1_disable_streams(struct v4l2_subdev *sd,
+@@ -1188,6 +1359,9 @@ static int vd55g1_disable_streams(struct v4l2_subdev *sd,
  	struct vd55g1 *sensor = to_vd55g1(sd);
  	int ret = 0;
  
-+	if (sensor->id == VD55G1_MODEL_ID_VD55G0)
++	if (sensor->version->id == VD55G1_MODEL_ID_VD55G0)
 +		return vd55g0_disable_streams(sensor);
 +
  	/* Retrieve Expo cluster to enable coldstart of AE */
  	ret = vd55g1_read_expo_cluster(sensor);
  
-@@ -1182,8 +1353,26 @@ static int vd55g1_patch(struct vd55g1 *sensor)
+@@ -1211,8 +1385,26 @@ static int vd55g1_patch(struct vd55g1 *sensor)
  	u64 patch;
  	int ret = 0;
  
--	/* vd55g1 needs a patch while vd65g4 does not */
--	if (sensor->id == VD55G1_MODEL_ID_VD55G1) {
-+	if (sensor->id == VD55G1_MODEL_ID_VD55G0) {
+-	/* Version 2 needs a patch while version 3 does not */
+-	if (sensor->version->id == VD55G1_MODEL_ID_2) {
++	if (sensor->version->id == VD55G1_MODEL_ID_VD55G0) {
 +		/*
 +		 * VD55G0: upload the Windows camx firmware patch, then load
 +		 * it (BOOT=2) and boot (BOOT=1); both commands self-clear.
@@ -433,12 +438,12 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
 +			dev_err(sensor->dev, "Failed to patch and boot\n");
 +			return ret;
 +		}
-+	} else if (sensor->id == VD55G1_MODEL_ID_VD55G1) {
-+		/* vd55g1 needs a patch while vd65g4 does not */
++	} else if (sensor->version->id == VD55G1_MODEL_ID_2) {
++		/* Version 2 needs a patch while version 3 does not */
  		vd55g1_write_array(sensor, VD55G1_REG_FWPATCH_START_ADDR,
  				   sizeof(vd55g1_patch_array),
  				   vd55g1_patch_array, &ret);
-@@ -1240,8 +1429,8 @@ static int vd55g1_get_selection(struct v4l2_subdev *sd,
+@@ -1270,8 +1462,8 @@ static int vd55g1_get_selection(struct v4l2_subdev *sd,
  	case V4L2_SEL_TGT_CROP_BOUNDS:
  		sel->r.top = 0;
  		sel->r.left = 0;
@@ -449,16 +454,7 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  		return 0;
  	}
  
-@@ -1255,7 +1444,7 @@ static int vd55g1_enum_mbus_code(struct v4l2_subdev *sd,
- 	struct vd55g1 *sensor = to_vd55g1(sd);
- 	u32 base_code;
- 
--	if (sensor->id == VD55G1_MODEL_ID_VD55G1) {
-+	if (sensor->id != VD55G1_MODEL_ID_VD65G4) {
- 		if (code->index >= ARRAY_SIZE(vd55g1_mbus_formats_mono))
- 			return -EINVAL;
- 		base_code = vd55g1_mbus_formats_mono[code->index];
-@@ -1318,8 +1507,11 @@ static int vd55g1_set_pad_fmt(struct v4l2_subdev *sd,
+@@ -1343,8 +1535,11 @@ static int vd55g1_set_pad_fmt(struct v4l2_subdev *sd,
  	struct v4l2_rect pad_crop;
  	unsigned int binning;
  
@@ -472,7 +468,7 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  					  width, height, sd_fmt->format.width,
  					  sd_fmt->format.height);
  
-@@ -1330,20 +1522,22 @@ static int vd55g1_set_pad_fmt(struct v4l2_subdev *sd,
+@@ -1355,20 +1550,22 @@ static int vd55g1_set_pad_fmt(struct v4l2_subdev *sd,
  	 * Use binning to maximize the crop rectangle size, and centre it in the
  	 * sensor.
  	 */
@@ -496,25 +492,25 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
 -	if (sd_fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE)
 +	/* VD55G0: fixed Windows-verbatim mode; no control remapping yet */
 +	if (sd_fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
-+	    sensor->id != VD55G1_MODEL_ID_VD55G0)
++	    sensor->version->id != VD55G1_MODEL_ID_VD55G0)
  		return vd55g1_new_format_change_controls(sensor,
  							 &sd_fmt->format,
  							 &pad_crop);
-@@ -1371,6 +1565,13 @@ static int vd55g1_init_state(struct v4l2_subdev *sd,
+@@ -1396,6 +1593,13 @@ static int vd55g1_init_state(struct v4l2_subdev *sd,
  	if (ret)
  		return ret;
  
-+	if (sensor->id == VD55G1_MODEL_ID_VD55G0) {
++	if (sensor->version->id == VD55G1_MODEL_ID_VD55G0) {
 +		/* Fixed Windows-verbatim mode, RAW10 output */
 +		vd55g1_update_pad_fmt(sensor, &vd55g0_supported_modes[0],
 +				      MEDIA_BUS_FMT_Y10_1X10, &fmt.format);
 +		return vd55g1_set_pad_fmt(sd, sd_state, &fmt);
 +	}
 +
- 	if (sensor->id == VD55G1_MODEL_ID_VD55G1)
+ 	if (sensor->version->color != VD55G1_COLOR_VERSION_BAYER)
  		code = vd55g1_mbus_formats_mono[0];
  	else
-@@ -1389,16 +1590,20 @@ static int vd55g1_enum_frame_size(struct v4l2_subdev *sd,
+@@ -1414,16 +1618,20 @@ static int vd55g1_enum_frame_size(struct v4l2_subdev *sd,
  	struct vd55g1 *sensor = to_vd55g1(sd);
  	u32 code;
  
@@ -538,7 +534,7 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  	fse->max_height = fse->min_height;
  
  	return 0;
-@@ -1579,19 +1784,43 @@ static int vd55g1_init_ctrls(struct vd55g1 *sensor)
+@@ -1603,19 +1811,43 @@ static int vd55g1_init_ctrls(struct vd55g1 *sensor)
  		sensor->vflip_ctrl->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
  	v4l2_ctrl_cluster(2, &sensor->hflip_ctrl);
  
@@ -556,7 +552,7 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
 -					      VD55G1_EXPO_MAX_TERM,
 -					      1, VD55G1_EXPO_DEF);
 +	/* Exposition cluster; the VD55G0 has no usable on-chip AE */
-+	if (sensor->id == VD55G1_MODEL_ID_VD55G0) {
++	if (sensor->version->id == VD55G1_MODEL_ID_VD55G0) {
 +		sensor->ae_ctrl = v4l2_ctrl_new_std_menu(hdl, ops,
 +							 V4L2_CID_EXPOSURE_AUTO,
 +							 1, ~0x3,
@@ -595,11 +591,11 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  	v4l2_ctrl_auto_cluster(4, &sensor->ae_ctrl, V4L2_EXPOSURE_MANUAL, true);
  
  	sensor->patgen_ctrl =
-@@ -1648,6 +1877,25 @@ static int vd55g1_init_ctrls(struct vd55g1 *sensor)
+@@ -1672,6 +1904,25 @@ static int vd55g1_init_ctrls(struct vd55g1 *sensor)
  	if (ret)
  		goto free_ctrls;
  
-+	if (sensor->id == VD55G1_MODEL_ID_VD55G0) {
++	if (sensor->version->id == VD55G1_MODEL_ID_VD55G0) {
 +		/*
 +		 * Controls whose register plumbing is VD55G1-specific (or
 +		 * unverified on the VD55G0) stay visible but read-only:
@@ -621,23 +617,26 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  	sensor->sd.ctrl_handler = hdl;
  	goto unlock_state;
  
-@@ -1668,7 +1916,8 @@ static int vd55g1_detect(struct vd55g1 *sensor)
+@@ -1704,7 +1955,11 @@ static int vd55g1_detect(struct vd55g1 *sensor)
+ 	int ret = 0;
+ 
+ 	vd55g1_read(sensor, VD55G1_REG_MODEL_ID, &id, &ret);
+-	vd55g1_read(sensor, VD55G1_REG_COLOR_VERSION, &color, &ret);
++	/* The VD55G0 is mono only; its colour version register is unknown */
++	if (id == VD55G1_MODEL_ID_VD55G0)
++		color = VD55G1_COLOR_VERSION_MONO;
++	else
++		vd55g1_read(sensor, VD55G1_REG_COLOR_VERSION, &color, &ret);
  	if (ret)
  		return ret;
  
--	if (id != VD55G1_MODEL_ID_VD55G1 && id != VD55G1_MODEL_ID_VD65G4) {
-+	if (id != VD55G1_MODEL_ID_VD55G1 && id != VD55G1_MODEL_ID_VD65G4 &&
-+	    id != VD55G1_MODEL_ID_VD55G0) {
- 		dev_warn(sensor->dev, "Unsupported sensor id 0x%x\n",
- 			 (u32)id);
- 		return -ENODEV;
-@@ -1691,9 +1940,67 @@ static int vd55g1_detect(struct vd55g1 *sensor)
- 		return -ENODEV;
- 	}
+@@ -1723,9 +1978,67 @@ static int vd55g1_detect(struct vd55g1 *sensor)
+ 
+ 	sensor->version = version;
  
 +	/* SP11 bring-up: report exactly what silicon answered */
-+	dev_info(sensor->dev, "detected %s (model id 0x%x, revision 0x%x)\n",
-+		 VD55G1_MODEL_ID_NAME(id), (u32)id, (u16)rev);
++	dev_info(sensor->dev, "detected %s (model id 0x%x)\n",
++		 version->name, (u32)id);
 +
  	return 0;
  }
@@ -699,7 +698,7 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  static int vd55g1_power_on(struct device *dev)
  {
  	struct v4l2_subdev *sd = dev_get_drvdata(dev);
-@@ -1715,9 +2022,17 @@ static int vd55g1_power_on(struct device *dev)
+@@ -1747,9 +2060,17 @@ static int vd55g1_power_on(struct device *dev)
  
  	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
  	usleep_range(5000, 10000);
@@ -717,7 +716,7 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  		goto disable_clock;
  	}
  
-@@ -1727,8 +2042,14 @@ static int vd55g1_power_on(struct device *dev)
+@@ -1759,8 +2080,14 @@ static int vd55g1_power_on(struct device *dev)
  		goto disable_clock;
  	}
  
@@ -728,13 +727,13 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
 +	 * gets its clock configuration from the Windows-verbatim config
 +	 * written in SW_STBY instead (proven order on SP11 hardware).
 +	 */
-+	if (sensor->id != VD55G1_MODEL_ID_VD55G0)
++	if (sensor->version->id != VD55G1_MODEL_ID_VD55G0)
 +		vd55g1_write(sensor, VD55G1_REG_EXT_CLOCK,
 +			     sensor->xclk_freq, &ret);
  
  	ret = vd55g1_patch(sensor);
  	if (ret) {
-@@ -1962,6 +2283,20 @@ static int vd55g1_probe(struct i2c_client *client)
+@@ -1989,6 +2316,20 @@ static int vd55g1_probe(struct i2c_client *client)
  		return -ENOMEM;
  	sensor->dev = &client->dev;
  
@@ -743,7 +742,7 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
 +	 * register layout (FSM address) is known before first I2C contact;
 +	 * vd55g1_detect() later verifies the silicon agrees.
 +	 */
-+	sensor->id = (uintptr_t)device_get_match_data(dev);
++	sensor->version = device_get_match_data(dev);
 +
 +	/* SP11 bring-up DEBUG: the DT says 0x10 but the VD55G0 sits at 0x60 */
 +	if (addr_override) {
@@ -755,11 +754,11 @@ diff --git a/drivers/media/i2c/vd55g1.c b/drivers/media/i2c/vd55g1.c
  	v4l2_i2c_subdev_init(&sensor->sd, client, &vd55g1_subdev_ops);
  
  	ret = vd55g1_parse_dt(sensor);
-@@ -2047,6 +2382,7 @@ static void vd55g1_remove(struct i2c_client *client)
- }
- 
- static const struct of_device_id vd55g1_dt_ids[] = {
-+	{ .compatible = "st,vd55g0", .data = (void *)VD55G1_MODEL_ID_VD55G0 },
- 	{ .compatible = "st,vd55g1", .data = (void *)VD55G1_MODEL_ID_VD55G1 },
- 	{ .compatible = "st,vd65g4", .data = (void *)VD55G1_MODEL_ID_VD65G4 },
+@@ -2077,6 +2418,7 @@ static const struct of_device_id vd55g1_dt_ids[] = {
+ 	{ .compatible = "st,vd55g1", .data = (void *)&vd55g1_versions[0] },
+ 	{ .compatible = "st,vd55g4", .data = (void *)&vd55g1_versions[1] },
+ 	{ .compatible = "st,vd65g4", .data = (void *)&vd55g1_versions[2] },
++	{ .compatible = "st,vd55g0", .data = (void *)&vd55g1_versions[3] },
  	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, vd55g1_dt_ids);

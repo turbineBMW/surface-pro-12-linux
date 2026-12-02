@@ -4,7 +4,7 @@
 
 pkgname=sp12-modules-dkms
 pkgver=1.22
-pkgrel=2
+pkgrel=3
 pkgdesc="Surface Pro 12 (Intel): SSAM registry (Flex Keyboard, battery), tablet switch, lid wake, Bluetooth LE OOB pairing, chassis buttons, NFC, cameras incl. IR and the IPU7 PSYS hardware ISP, battery charge limit, keyboard wake, platform profile readback, keyboard backlight (DKMS)"
 arch=('any')
 url="https://github.com/linux-surface/linux-surface/issues/2144"
