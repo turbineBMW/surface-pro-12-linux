@@ -9,7 +9,7 @@
 # Sources: ../../userspace.
 
 pkgname=sp12-flex-tools
-pkgver=1.35
+pkgver=1.36
 pkgrel=1
 pkgdesc="Surface Pro 12 (Intel): Flex Keyboard Bluetooth OOB pairing, reconnect-on-detach, camera ISP default, battery charge limit, keyboard wake, IR camera wiring, ambient light stream, NFC reader, power-saver extras, package hold for Omarchy refreshes"
 arch=('any')
@@ -75,6 +75,8 @@ package() {
 		"${pkgdir}/usr/lib/modprobe.d/sp12-display.conf"
 	install -Dm644 "$u/usr/share/libalpm/hooks/90-sp12-display-initramfs.hook" \
 		"${pkgdir}/usr/share/libalpm/hooks/90-sp12-display-initramfs.hook"
+	install -Dm755 "$u/usr/local/libexec/sp12-display-initramfs" \
+		"${pkgdir}/usr/lib/sp12/sp12-display-initramfs"
 	install -Dm644 "$u/usr/lib/udev/hwdb.d/61-sp12-flex-touchpad.hwdb" \
 		"${pkgdir}/usr/lib/udev/hwdb.d/61-sp12-flex-touchpad.hwdb"
 	install -Dm644 "$u/usr/share/libinput/60-sp12-flex-keyboard.quirks" \
