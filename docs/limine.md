@@ -1,5 +1,10 @@
 # Limine on the Surface Pro 12 (Intel)
 
+> Since 2026-12-03 this machine boots with systemd-boot, with Secure Boot on
+> (`docs/secure-boot.md`), and Limine is no longer installed. This write-up
+> stays for the record and for SP12s still on Limine. The patched build is in
+> `pkg/limine`.
+
 Stock Limine 12.9.0 (Omarchy's bootloader) never runs on this machine: the
 firmware skips its boot entry and falls through to the next one. Two separate
 bugs are involved. Bug 1 is fixed upstream since 12.11; bug 2 still needs

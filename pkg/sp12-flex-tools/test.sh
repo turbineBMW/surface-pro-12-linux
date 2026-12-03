@@ -335,7 +335,7 @@ done
 # pacman.conf, once, replacing older versions of its block.
 hold="$u/omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages"
 pc="$scratch/pacman.conf"
-want="IgnorePkg = limine libcamera libcamera-ipa libcamera-tools pipewire-libcamera bluez bluez-libs bluez-utils"
+want="IgnorePkg = libcamera libcamera-ipa libcamera-tools pipewire-libcamera bluez bluez-libs bluez-utils"
 printf '# pacman.conf\n\n[options]\nColor\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n' >"$pc"
 SP12_PACMAN_CONF=$pc "$hold" >/dev/null
 [[ $(sed -n 4,5p "$pc") == "# sp12: hold"*$'\n'"$want" ]] || fail "the hold goes right after [options]"

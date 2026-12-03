@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run by 90-sp12-display-initramfs.hook when sp12-display.conf changes. xe
+# reads its options from the initramfs. Limine's mkinitcpio hook doesn't watch
+# modprobe.d, so rebuild its UKIs here. On systemd-boot, Omarchy's own
+# 90-mkinitcpio-install.hook watches usr/lib/modprobe.d/ and rebuilds the boot
+# images itself, and limine-mkinitcpio is gone: nothing to do.
+command -v limine-mkinitcpio >/dev/null 2>&1 || exit 0
+exec limine-mkinitcpio

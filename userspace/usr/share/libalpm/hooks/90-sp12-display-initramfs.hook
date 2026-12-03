@@ -1,5 +1,7 @@
-# xe reads its options from the initramfs, and 90-mkinitcpio-install.hook
-# doesn't watch modprobe.d: rebuild the UKI when sp12-display.conf changes.
+# xe reads its options from the initramfs, and Limine's 90-mkinitcpio-install
+# hook doesn't watch modprobe.d: rebuild the UKI when sp12-display.conf changes.
+# Limine only; on systemd-boot Omarchy's own hook covers modprobe.d (see
+# /usr/lib/sp12/sp12-display-initramfs).
 [Trigger]
 Type = Path
 Operation = Install
@@ -8,6 +10,6 @@ Operation = Remove
 Target = usr/lib/modprobe.d/sp12-display.conf
 
 [Action]
-Description = Rebuilding the UKI for the SP12 display options...
+Description = Rebuilding the Limine UKI for the SP12 display options...
 When = PostTransaction
-Exec = /usr/bin/limine-mkinitcpio
+Exec = /usr/lib/sp12/sp12-display-initramfs

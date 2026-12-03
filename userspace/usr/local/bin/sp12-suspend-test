@@ -62,7 +62,7 @@ preflight() {
 		# efi-pstore is on (efi_pstore.pstore_disable=0 on the kernel command line).
 		sysctl -q kernel.hung_task_panic=1 kernel.panic=90
 		[ "$(cat /sys/module/efi_pstore/parameters/pstore_disable 2>/dev/null)" = N ] ||
-			echo "note: efi-pstore is off, a panic reboots the machine but its log is lost (add efi_pstore.pstore_disable=0 to /etc/kernel/cmdline)"
+			echo "note: efi-pstore is off, a panic reboots the machine but its log is lost (sudo omarchy-boot-cmdline set efi-pstore efi_pstore.pstore_disable=0, then sudo omarchy-boot-rebuild)"
 	fi
 	if [ $trace = 1 ]; then
 		echo 1 > /sys/power/pm_trace && echo "pm_trace on: after a hang and a reboot, 'sp12-suspend-test report' shows the device; the RTC clock is wrong until the next clean shutdown"
