@@ -1,0 +1,113 @@
+#!/bin/bash
+# Surface Pro 12: Secure Boot with our own keys on Omarchy's systemd-boot.
+#
+# Omarchy's own Secure Boot mode (omarchy-boot-sync secure-enable) can't be
+# used here: it boots only kernels signed by the Omarchy Root CA (not
+# linux-sp12test) and adds lockdown=integrity, which stops hibernation and
+# rejects the sp12 DKMS modules (keyboard, Bluetooth, cameras, NFC). So the
+# keys are our own (sbctl, enrolled with Microsoft's so Windows still boots).
+# Omarchy signs every boot image it builds, snapshot entries included, when
+# its store has signing=required and a db key in keys/, and sbctl signs the
+# systemd-boot loader and re-signs it after package updates.
+#
+#   sp12-secure-boot setup   hand sbctl's db key to Omarchy, turn signing on,
+#                            rebuild the boot images, sign the loader
+#   sp12-secure-boot check   every EFI binary on the ESP is signed by our db
+#                            key, and the firmware state
+#
+# Enrolling the keys stays a separate, deliberate step:
+#   sbctl enroll-keys --microsoft
+# Run check first: an unsigned loader or image won't boot with Secure Boot on
+# (recovery: turn Secure Boot off in the Surface UEFI, Volume Up + Power).
+
+set -euo pipefail
+
+STORE=${OMARCHY_BOOT_STORE:-/var/lib/omarchy/boot}
+SBCTL_KEYS=${SBCTL_KEYS:-/var/lib/sbctl/keys}
+ESP=${SP12_ESP:-/boot}
+LOADER=/usr/lib/systemd/boot/efi/systemd-bootx64.efi
+
+die() { echo "sp12-secure-boot: $*" >&2; exit 1; }
+((EUID == 0)) || die "run as root"
+
+state_get() { sed -n "s/^$1=//p" "$STORE/state" 2>/dev/null | tail -1; }
+# The same key=value format omarchy-boot-switch writes, replaced atomically.
+state_set() {
+  local tmp
+  tmp=$(mktemp "$STORE/state.XXXXXX")
+  grep -v "^$1=" "$STORE/state" >"$tmp" || true
+  printf '%s=%s\n' "$1" "$2" >>"$tmp"
+  chmod 0644 "$tmp"
+  sync "$tmp"
+  mv -f "$tmp" "$STORE/state"
+  sync "$STORE"
+}
+
+efivar_byte() {
+  local f
+  f=$(ls /sys/firmware/efi/efivars/"$1"-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null) || { echo "?"; return; }
+  od -An -t u1 -j4 -N1 "$f" | tr -d ' '
+}
+
+setup() {
+  command -v sbctl >/dev/null || die "sbctl isn't installed"
+  [[ $(omarchy-boot-backend) == systemd-boot && $(state_get phase) == active ]] ||
+    die "the switch to systemd-boot hasn't finished"
+  [[ $(state_get secure_boot) != enabled ]] ||
+    die "Omarchy's own Secure Boot mode is on; it can't boot this machine's kernel and modules"
+  findmnt -n "$STORE" >/dev/null || die "$STORE isn't mounted"
+  [[ -s $SBCTL_KEYS/db/db.key && -s $SBCTL_KEYS/db/db.pem ]] ||
+    die "no sbctl keys in $SBCTL_KEYS: run sbctl create-keys first"
+
+  echo "Handing sbctl's db key to Omarchy ($STORE/keys)"
+  install -d -m700 "$STORE/keys"
+  install -m600 "$SBCTL_KEYS/db/db.key" "$STORE/keys/db.key"
+  install -m644 "$SBCTL_KEYS/db/db.pem" "$STORE/keys/db.crt"
+  state_set signing required
+
+  echo "Rebuilding and signing the boot images"
+  omarchy-boot-rebuild
+
+  echo "Signing systemd-boot"
+  # bootctl install/update prefer the .signed copy; sbctl re-signs it when
+  # systemd updates the loader.
+  sbctl sign -s -o "$LOADER.signed" "$LOADER"
+  sbctl sign -s "$ESP/EFI/systemd/systemd-bootx64.efi"
+  if [[ -f $ESP/EFI/BOOT/BOOTX64.EFI ]] && grep -qa systemd-boot "$ESP/EFI/BOOT/BOOTX64.EFI"; then
+    sbctl sign -s "$ESP/EFI/BOOT/BOOTX64.EFI"
+  fi
+  echo
+  check
+}
+
+check() {
+  local bad=0 file cert=$SBCTL_KEYS/db/db.pem
+  command -v sbverify >/dev/null || die "sbverify (sbsigntools) isn't installed"
+  [[ -s $cert ]] || die "no sbctl db certificate at $cert"
+  echo "Omarchy: backend $(omarchy-boot-backend), phase $(state_get phase), signing $(state_get signing), own secure_boot mode $(state_get secure_boot | grep -x enabled || echo off)"
+  echo "Firmware: SecureBoot=$(efivar_byte SecureBoot) SetupMode=$(efivar_byte SetupMode)"
+  echo
+  # Every PE binary on the ESP the firmware or systemd-boot could start.
+  while IFS= read -r -d '' file; do
+    if sbverify --cert "$cert" "$file" >/dev/null 2>&1; then
+      echo "signed    $file"
+    else
+      echo "UNSIGNED  $file"
+      bad=1
+    fi
+  done < <(find "$ESP" -type f \( -iname '*.efi' \) -not -path "$ESP/EFI/Microsoft/*" -print0 | sort -z)
+  sbverify --cert "$cert" "$LOADER.signed" >/dev/null 2>&1 ||
+    { echo "UNSIGNED  $LOADER.signed (missing or unsigned)"; bad=1; }
+  echo
+  if ((bad)); then
+    echo "Not ready: sign the files above before enrolling keys or turning Secure Boot on."
+    return 1
+  fi
+  echo "Every EFI binary is signed with our db key."
+}
+
+case ${1:-} in
+setup) setup ;;
+check) check ;;
+*) echo "usage: sp12-secure-boot setup | check" >&2; exit 2 ;;
+esac
