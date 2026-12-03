@@ -599,7 +599,8 @@ touch on the attached keyboard, or its reconnect, wakes the tablet out of
 hibernation to the LUKS prompt (the folded, closed keyboard cannot be
 touched, so the closed-lid case is unaffected); and the first IR stream
 after a power loss failing is a vd55g1 wrinkle worth a retry in the driver.
-With the cameras surviving, `HibernateDelaySec` went from 48 h to 12 h and
+With the cameras surviving, `HibernateDelaySec` went from 48 h to 12 h (4 h
+since 2026-12-03) and
 the hook now reports whether the IPU re-authenticated after a hibernate.
 
 **IR node format reset (2026-11-08 evening, open).** After the second
@@ -691,11 +692,12 @@ automatic unlock (TPM, keyfile), turn this off, or a restore would need no
 secret at all.
 
 Decision: `suspend-then-hibernate` for the lid (logind) and the idle plugin,
-with `HibernateDelaySec=48h` (12 h since the IPU fix below) and `HibernateOnACPower=no`
+with `HibernateDelaySec=48h` (12 h since the IPU fix below, 4 h since
+2026-12-03) and `HibernateOnACPower=no`
 (`etc/systemd/sleep.conf.d/30-sp12-hibernate.conf`,
-`etc/systemd/logind.conf.d/30-sp12-lid.conf`): a night or a day closed is
-never touched (0.3 W, ~6 % per 12 h), a forgotten multi-day close hibernates
-instead of draining, and the hook then logs a warning and leaves
+`etc/systemd/logind.conf.d/30-sp12-lid.conf`): a short close stays s2idle
+(0.2-0.3 W, under 2 % per 4 h), a night or longer hibernates instead of
+draining, and the hook then logs a warning and leaves
 `/run/sp12/cameras-need-reboot`. With the panic fixed and `kernel.panic=60`
 this is the second net, not the first. The sentinel is only armed for plain
 suspends, so an overnight record now comes from the battery history, not
