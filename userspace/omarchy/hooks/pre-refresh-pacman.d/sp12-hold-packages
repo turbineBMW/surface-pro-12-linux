@@ -3,7 +3,6 @@
 # `omarchy refresh pacman` (channel switches, `omarchy reinstall`) rewrites
 # /etc/pacman.conf and runs `pacman -Syyuu`, which would replace them with
 # Arch's builds:
-#   limine               stock Limine freezes on this firmware (no boot)
 #   libcamera*           SP12 sensor support, tuning, binning, NR, lens shading
 #   pipewire-libcamera   PipeWire's camera plugin linked against libcamera 0.8
 #   bluez*               HID suspend and paused notifications over sleep
@@ -17,7 +16,7 @@
 
 CONF=${SP12_PACMAN_CONF:-/etc/pacman.conf}
 MARK="# sp12: hold the Surface Pro 12 builds (pre-refresh-pacman hook sp12-hold-packages)"
-PKGS="limine libcamera libcamera-ipa libcamera-tools pipewire-libcamera bluez bluez-libs bluez-utils"
+PKGS="libcamera libcamera-ipa libcamera-tools pipewire-libcamera bluez bluez-libs bluez-utils"
 LINE="IgnorePkg = $PKGS"
 
 # Already in place, exactly once.
@@ -33,7 +32,8 @@ fi
 
 # Drop older copies of the block (any marker line and the line after it, and
 # the limine-only line of this hook's first version), then add the block
-# right after [options].
+# right after [options]. Limine was held too until the move to systemd-boot
+# (docs/secure-boot.md); an older block that still names it is replaced.
 "${run[@]}" sed -i \
   -e '/^# sp12: hold the Surface Pro 12 builds/{N;d}' \
   -e '/^IgnorePkg = limine$/d' \

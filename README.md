@@ -26,8 +26,8 @@ needs 7.4).
 | Flex Keyboard detached over Bluetooth | ✅ | LE legacy OOB SMP (`dkms/`) + `sp12-flex-pair` (`userspace/`) |
 | Accelerometer / ALS / auto-rotation | ✅ | Microsoft's ISH firmware (not redistributable, see below); `sp12-als` streams the light sensor for auto-brightness |
 | Speakers, mic, Wi-Fi, Bluetooth, backlight | ✅ | stock kernel |
-| Limine (Omarchy's bootloader) | ✅ with a patch | firmware-memory fix (`limine/`, `pkg/limine`); the NX_COMPAT fix is upstream since 12.11; held through Omarchy package refreshes (below) |
-| Limine `protocol: linux` | ❌ | freezes after handoff; `protocol: efi` / UKI works (see `docs/limine.md`) |
+| systemd-boot + Secure Boot | ✅ | Omarchy 4.6's switch from Limine, with `linux-sp12test` as the default kernel; Secure Boot with our own keys plus Microsoft's (`sp12-secure-boot`, `docs/secure-boot.md`). Omarchy's own Secure Boot mode is not usable: its lockdown stops hibernation and the DKMS modules |
+| Limine (Omarchy's earlier bootloader) | ✅ with a patch | firmware-memory fix (`limine/`, `pkg/limine`); the NX_COMPAT fix is upstream since 12.11; `protocol: linux` still freezes (`docs/limine.md`). Not used since the move to systemd-boot |
 | Rear (OV13858) + front (IMX681) cameras | ✅ | `ov13858` power, new `imx681`, `ipu-bridge` entries (`dkms/`). Two pipelines: the IPU7 hardware ISP (kernel 7.4+, `isp/`, `dkms/psys/`) or libcamera's software ISP (`pkg/libcamera-sp12`); apps and browsers get them through PipeWire |
 | Automatic framing (front camera) | ✅ | face-following crop in the hardware ISP, YuNet on the NPU (`autoframe/`, `pkg/sp12-autoframe`), Omarchy bar widget |
 | IR camera (VD55G0) + emitter | ✅ | `vd55g1` with VD55G0 support (`dkms/`); GREY 644×604 on `/dev/sp12-ir`; face unlock works with `facelock` (AUR) |
@@ -57,7 +57,7 @@ needs 7.4).
   Its Windows inputs stay in `private/`. Plan: `docs/hardware-isp-plan.md`.
 - `autoframe/` — `sp12autoframe`, the GStreamer element for automatic framing.
   Plan: `docs/auto-framing-plan.md`.
-- `pkg/` — PKGBUILDs: `limine` (patched, `epoch=1`), `sp12-modules-dkms`,
+- `pkg/` — PKGBUILDs: `limine` (patched, `epoch=1`, for machines still on Limine), `sp12-modules-dkms`,
   `sp12-flex-tools`, `libcamera-sp12` (libcamera 0.8.0 + Surface Pro 12 camera
   support), `pipewire-libcamera-sp12` (PipeWire's libcamera plugin rebuilt for
   libcamera 0.8 until Arch ships it), `bluez-sp12` (BlueZ with the sleep
@@ -65,7 +65,7 @@ needs 7.4).
   ISP and automatic framing; the HAL package is built locally and never
   published), `sp12-ish-firmware` (private, see below).
   `bluez-sp12` and `pipewire-libcamera-sp12` track Arch's exact versions:
-  rebuild them when Arch updates bluez or pipewire. `limine`, libcamera,
+  rebuild them when Arch updates bluez or pipewire. libcamera,
   `pipewire-libcamera` and bluez are held with `IgnorePkg` (next section), so
   pacman reports Arch's newer versions as ignored until they are rebuilt here.
 - `iso/` — builds an Omarchy ISO with all of the above in its offline mirror
@@ -91,15 +91,16 @@ sudo sp12-flex-pair                   # optional: pair the Flex Keyboard for det
 
 `omarchy refresh pacman` (run by channel switches and `omarchy reinstall`)
 rewrites `/etc/pacman.conf` and runs `pacman -Syyuu`, which would replace our
-builds with Arch's, and stock Limine does not boot this machine. Install the
-hook that holds them, and run it once for the current config:
+builds (libcamera, pipewire-libcamera, BlueZ) with Arch's. Install the hook
+that holds them, and run it once for the current config:
 
 ```sh
 omarchy hook install pre-refresh-pacman /usr/share/sp12/omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages
 ~/.config/omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages
 ```
 
-If Limine was replaced anyway, `docs/limine.md` has the recovery.
+On a machine still booting Limine, hold `limine` too (stock Limine does not
+boot this firmware; `docs/limine.md` has the recovery).
 
 ## Omarchy ISO
 
