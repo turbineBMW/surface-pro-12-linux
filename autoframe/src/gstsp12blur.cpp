@@ -2,17 +2,18 @@
 // camera relay, in place on NV12, like Windows Studio Effects' "standard
 // blur" (and Teams' background images).
 //
-// A person segmenter (PP-HumanSeg, 192x192) runs on the NPU every
-// `interval` frames and gives a soft person mask. The background is the frame
-// shrunk 8x, stack-blurred and scaled back up: the same look as a full-size
-// blur for a fraction of the work. Each pixel is then mixed between the frame
-// and that background by the mask. Measured per 1080p frame, single thread,
-// power-saver: shrink 0.1 ms, blur 0.15, scale up 1.6, blend 0.8, plus the
-// mask (1.6 ms every second frame) and the segmenter (about 2.3 ms with its
-// input, every second frame). INTER_AREA and GaussianBlur at quarter size
-// cost 6 ms; the heavy blur hides the shrink's aliasing anyway. Disabled,
-// the element is in passthrough and costs nothing; the segmenter loads the
-// first time blur is switched on.
+// A person segmenter (PP-HumanSeg at 448x256) runs on the NPU every
+// `interval` frames and gives a coarse person mask; a colour guided filter
+// snaps its edges to the frame's (see GF_RADIUS). The background is the
+// frame shrunk 8x, stack-blurred and scaled back up: the same look as a
+// full-size blur for a fraction of the work. Each pixel is then mixed
+// between the frame and that background by the mask. Measured per 1080p
+// frame, single thread: shrink, blur, scale up and blend about 1 ms; every
+// second frame the mask, 7 ms (2.3 of them waiting for the NPU, 2.2 the
+// guided filter). INTER_AREA and GaussianBlur at quarter size cost 6 ms; the
+// heavy blur hides the shrink's aliasing anyway. Disabled, the element is in
+// passthrough and costs nothing; the segmenter loads the first time blur is
+// switched on.
 //
 // background=image replaces the background with a picture instead: the mask
 // mixes the frame with `image-file`, a raw NV12 frame of exactly the video's
@@ -47,18 +48,25 @@ GST_DEBUG_CATEGORY_STATIC(gst_sp12_blur_debug);
 
 #define DEFAULT_MODEL "/usr/share/sp12/human_segmentation_pphumanseg_2023mar.onnx"
 #define DEFAULT_DEVICE "NPU"
-#define SEG_SIZE 192
+/* The segmenter's input: 16:9 like the video (the model was trained at
+ * 192x192 but takes any multiple of 32; a squashed square lost the ears). */
+#define SEG_W 448
+#define SEG_H 256
 /* PP-HumanSeg's person probability is poorly calibrated: plain background
  * sits around 0.3, clutter near a person up to 0.5, the person above 0.8.
  * smoothstep(LO, HI) maps that to a clean 0..1 mask. */
 #define MASK_LO 0.45f
 #define MASK_HI 0.75f
-/* A replacement image shows a band of the real room around the person that
- * a blur hides. Raising the threshold makes the person see-through (the
- * model's person probability often peaks near 0.75); shrinking the mask by
- * one cell (~10 px at 1080p) and feathering less removes the band. */
-#define FEATHER 1.2
-#define FEATHER_IMAGE 0.8
+/* Edge refinement: a colour guided filter (He et al.) on the segmenter's
+ * input snaps the coarse mask to the frame's own edges: ears, the gap
+ * between ear and head (wall and skin differ in colour more than in
+ * brightness), hands and arms. Radius in pixels of the segmenter input
+ * (about 4 px of 1080p each); eps (colour 0..1, squared) is the contrast
+ * below which the mask stays smooth. The filter's per-pixel linear model,
+ * mask = a . colour + b, is scaled up and applied to the frame at chroma
+ * size (960x540), so the edge is within a pixel or two of the frame's. */
+#define GF_RADIUS 3
+#define GF_EPS 1e-3f
 /* Weight of the newest mask against the running one: steadier edges. */
 #define MASK_EMA 0.6f
 #define DEFAULT_IMAGE_FILE "/run/sp12/background.nv12"
@@ -73,7 +81,11 @@ struct BlurState {
     cv::Mat ys, uvs;               /* frame shrunk 8x (Y, interleaved UV) */
     cv::Mat ybg_s, uvbg_s;         /* the same, blurred */
     cv::Mat ybg, uvbg;             /* blurred background at full size */
-    cv::Mat seg_nv12, seg_uv, seg_bgr, prob, ema, mask8;
+    cv::Mat yh, yq, uvq;           /* luma shrunk 2x, frame shrunk 4x */
+    cv::Mat seg_nv12, seg_uv, seg_bgr, prob, ema, coarse;
+    /* guided filter: guide, products, box means, coefficients */
+    cv::Mat g_i, g_ip, g_ii1, g_ii2, m_i, m_p, m_ip, m_ii1, m_ii2, g_a, g_b;
+    cv::Mat k4, k4_half;           /* the model for Y, U, V, 1 */
     cv::Mat mask_y, mask_uv;       /* person mask at full Y and UV size, 0..255 */
     cv::Mat img_y, img_uv;         /* replacement background, frame size */
     time_t img_mtime = 0;
@@ -253,7 +265,7 @@ static bool ensure_segmenter(GstSp12Blur *self) {
     gint64 t0 = g_get_monotonic_time();
     for (const char *dev : order) {
         try {
-            st->seg.reset(new sp12::Segmenter(model, dev, SEG_SIZE, SEG_SIZE, cache));
+            st->seg.reset(new sp12::Segmenter(model, dev, SEG_W, SEG_H, cache));
             break;
         } catch (const std::exception &e) {
             GST_WARNING_OBJECT(self, "segmenter on %s failed: %s", dev, e.what());
@@ -316,15 +328,23 @@ static inline float smoothstep(float x, float lo, float hi) {
     return x * x * (3.f - 2.f * x);
 }
 
-/* New person mask from the 8x-shrunk frame; updates mask_y and mask_uv. */
-static void update_mask(GstSp12Blur *self, int fw, int fh, bool image) {
+static void guided_mask(BlurState *st, const cv::Mat &uv_io, int fw, int fh);
+
+/* New person mask for the frame; updates mask_y and mask_uv. */
+static void update_mask(GstSp12Blur *self, const cv::Mat &y_io, const cv::Mat &uv_io, int fw, int fh) {
     BlurState *st = self->st;
-    const int n = SEG_SIZE;
-    if (st->seg_nv12.empty()) st->seg_nv12.create(n * 3 / 2, n, CV_8UC1);
-    cv::Mat ydst = st->seg_nv12(cv::Rect(0, 0, n, n));
-    cv::resize(st->ys, ydst, ydst.size(), 0, 0, cv::INTER_LINEAR);
-    cv::resize(st->uvs, st->seg_uv, cv::Size(n / 2, n / 2), 0, 0, cv::INTER_LINEAR);
-    st->seg_uv.reshape(1, n / 2).copyTo(st->seg_nv12(cv::Rect(0, n, n, n / 2)));
+    const int qw = std::max(1, fw / 4), qh = std::max(1, fh / 4);
+    /* Area shrinks by exact factors: a clean input and guide, no aliasing. */
+    cv::resize(y_io, st->yh, cv::Size(fw / 2, fh / 2), 0, 0, cv::INTER_AREA);
+    cv::resize(st->yh, st->yq, cv::Size(qw, qh), 0, 0, cv::INTER_AREA);
+    cv::resize(uv_io, st->uvq, cv::Size(std::max(1, qw / 2), std::max(1, qh / 2)), 0, 0, cv::INTER_AREA);
+
+    const int sw = SEG_W, sh = SEG_H;
+    if (st->seg_nv12.empty()) st->seg_nv12.create(sh * 3 / 2, sw, CV_8UC1);
+    cv::Mat ydst = st->seg_nv12(cv::Rect(0, 0, sw, sh));
+    cv::resize(st->yq, ydst, ydst.size(), 0, 0, cv::INTER_LINEAR);
+    cv::resize(st->uvq, st->seg_uv, cv::Size(sw / 2, sh / 2), 0, 0, cv::INTER_LINEAR);
+    st->seg_uv.reshape(1, sh / 2).copyTo(st->seg_nv12(cv::Rect(0, sh, sw, sh / 2)));
     cv::cvtColor(st->seg_nv12, st->seg_bgr, cv::COLOR_YUV2BGR_NV12);
     st->seg->infer(st->seg_bgr, st->prob);
 
@@ -332,17 +352,103 @@ static void update_mask(GstSp12Blur *self, int fw, int fh, bool image) {
     else cv::addWeighted(st->prob, MASK_EMA, st->ema, 1.f - MASK_EMA, 0, st->ema);
     st->have_mask = true;
 
-    st->mask8.create(n, n, CV_8UC1);
-    for (int y = 0; y < n; y++) {
-        const float *p = st->ema.ptr<float>(y);
-        uint8_t *m = st->mask8.ptr<uint8_t>(y);
-        for (int x = 0; x < n; x++) m[x] = (uint8_t)std::lround(smoothstep(p[x], MASK_LO, MASK_HI) * 255.f);
+    /* Coarse mask p: 0..1 at the segmenter's size. */
+    st->coarse.create(sh, sw, CV_32F);
+    for (int y = 0; y < sh; y++) {
+        const float *e = st->ema.ptr<float>(y);
+        float *m = st->coarse.ptr<float>(y);
+        for (int x = 0; x < sw; x++) m[x] = smoothstep(e[x], MASK_LO, MASK_HI);
     }
-    if (image) cv::erode(st->mask8, st->mask8, cv::Mat());
-    /* Feather the edge a little: hair and shoulders blend instead of cutting. */
-    cv::GaussianBlur(st->mask8, st->mask8, cv::Size(0, 0), image ? FEATHER_IMAGE : FEATHER);
-    cv::resize(st->mask8, st->mask_y, cv::Size(fw, fh), 0, 0, cv::INTER_LINEAR);
-    cv::resize(st->mask8, st->mask_uv, cv::Size(fw / 2, fh / 2), 0, 0, cv::INTER_LINEAR);
+    guided_mask(st, uv_io, fw, fh);
+}
+
+/* Colour guided filter, guide = the segmenter's BGR input (0..1), input =
+ * the coarse mask. Per window p ~ a . I + b: a = (Sigma + eps)^-1 cov(I, p),
+ * b = mean(p) - a . mean(I); a and b are averaged once more. Then, since
+ * that BGR came from NV12 by a linear map (OpenCV's BT.601 YUV2BGR), the
+ * model is rewritten for Y, U and V, scaled up and applied to the frame's
+ * own NV12 at chroma size: mask = kY * Y + kU * U + kV * V + k0, then
+ * scaled up for Y. */
+static void guided_mask(BlurState *st, const cv::Mat &uv_io, int fw, int fh) {
+    const int sw = st->coarse.cols, sh = st->coarse.rows;
+    const cv::Size k(2 * GF_RADIUS + 1, 2 * GF_RADIUS + 1);
+    auto box = [&](const cv::Mat &src, cv::Mat &dst) {
+        cv::boxFilter(src, dst, CV_32F, k, cv::Point(-1, -1), true, cv::BORDER_REFLECT);
+    };
+    st->seg_bgr.convertTo(st->g_i, CV_32FC3, 1.0 / 255);
+    st->g_ip.create(sh, sw, CV_32FC3);
+    st->g_ii1.create(sh, sw, CV_32FC3);  /* BB BG BR */
+    st->g_ii2.create(sh, sw, CV_32FC3);  /* GG GR RR */
+    for (int y = 0; y < sh; y++) {
+        const float *I = st->g_i.ptr<float>(y), *p = st->coarse.ptr<float>(y);
+        float *ip = st->g_ip.ptr<float>(y), *i1 = st->g_ii1.ptr<float>(y), *i2 = st->g_ii2.ptr<float>(y);
+        for (int x = 0; x < sw; x++) {
+            const float b = I[3 * x], g = I[3 * x + 1], r = I[3 * x + 2];
+            ip[3 * x] = b * p[x], ip[3 * x + 1] = g * p[x], ip[3 * x + 2] = r * p[x];
+            i1[3 * x] = b * b, i1[3 * x + 1] = b * g, i1[3 * x + 2] = b * r;
+            i2[3 * x] = g * g, i2[3 * x + 1] = g * r, i2[3 * x + 2] = r * r;
+        }
+    }
+    box(st->g_i, st->m_i);
+    box(st->coarse, st->m_p);
+    box(st->g_ip, st->m_ip);
+    box(st->g_ii1, st->m_ii1);
+    box(st->g_ii2, st->m_ii2);
+    st->g_a.create(sh, sw, CV_32FC3);
+    st->g_b.create(sh, sw, CV_32F);
+    for (int y = 0; y < sh; y++) {
+        const float *mi = st->m_i.ptr<float>(y), *mp = st->m_p.ptr<float>(y), *mip = st->m_ip.ptr<float>(y);
+        const float *i1 = st->m_ii1.ptr<float>(y), *i2 = st->m_ii2.ptr<float>(y);
+        float *a = st->g_a.ptr<float>(y), *b = st->g_b.ptr<float>(y);
+        for (int x = 0; x < sw; x++) {
+            const float mb = mi[3 * x], mg = mi[3 * x + 1], mr = mi[3 * x + 2], p = mp[x];
+            /* covariance of the guide (symmetric) and of guide and mask */
+            const float sbb = i1[3 * x] - mb * mb + GF_EPS, sbg = i1[3 * x + 1] - mb * mg,
+                        sbr = i1[3 * x + 2] - mb * mr, sgg = i2[3 * x] - mg * mg + GF_EPS,
+                        sgr = i2[3 * x + 1] - mg * mr, srr = i2[3 * x + 2] - mr * mr + GF_EPS;
+            const float cb = mip[3 * x] - mb * p, cg = mip[3 * x + 1] - mg * p, cr = mip[3 * x + 2] - mr * p;
+            /* 3x3 symmetric inverse by cofactors */
+            const float c00 = sgg * srr - sgr * sgr, c01 = sbr * sgr - sbg * srr, c02 = sbg * sgr - sbr * sgg;
+            const float c11 = sbb * srr - sbr * sbr, c12 = sbg * sbr - sbb * sgr, c22 = sbb * sgg - sbg * sbg;
+            const float inv = 1.f / (sbb * c00 + sbg * c01 + sbr * c02);
+            const float ab = (c00 * cb + c01 * cg + c02 * cr) * inv;
+            const float ag = (c01 * cb + c11 * cg + c12 * cr) * inv;
+            const float ar = (c02 * cb + c12 * cg + c22 * cr) * inv;
+            a[3 * x] = ab, a[3 * x + 1] = ag, a[3 * x + 2] = ar;
+            b[x] = p - ab * mb - ag * mg - ar * mr;
+        }
+    }
+    box(st->g_a, st->g_a);
+    box(st->g_b, st->g_b);
+
+    /* B = 1.164 (Y-16) + 2.018 (U-128), G = 1.164 (Y-16) - 0.391 (U-128)
+     * - 0.813 (V-128), R = 1.164 (Y-16) + 1.596 (V-128), all / 255; the
+     * mask is wanted in 0..255, which cancels the / 255. */
+    st->k4.create(sh, sw, CV_32FC4);
+    for (int y = 0; y < sh; y++) {
+        const float *a = st->g_a.ptr<float>(y), *b = st->g_b.ptr<float>(y);
+        float *k = st->k4.ptr<float>(y);
+        for (int x = 0; x < sw; x++) {
+            const float ab = a[3 * x], ag = a[3 * x + 1], ar = a[3 * x + 2];
+            const float kY = 1.164f * (ab + ag + ar), kU = 2.018f * ab - 0.391f * ag, kV = 1.596f * ar - 0.813f * ag;
+            k[4 * x] = kY, k[4 * x + 1] = kU, k[4 * x + 2] = kV;
+            k[4 * x + 3] = 255.f * b[x] - 16.f * kY - 128.f * (kU + kV);
+        }
+    }
+    const int cw = fw / 2, ch = fh / 2;
+    cv::resize(st->k4, st->k4_half, cv::Size(cw, ch), 0, 0, cv::INTER_LINEAR);
+    st->mask_uv.create(ch, cw, CV_8UC1);
+    for (int y = 0; y < ch; y++) {
+        const uint8_t *l = st->yh.ptr<uint8_t>(y), *uv = uv_io.ptr<uint8_t>(y);
+        const float *k = st->k4_half.ptr<float>(y);
+        uint8_t *m = st->mask_uv.ptr<uint8_t>(y);
+        for (int x = 0; x < cw; x++) {
+            float v = k[4 * x] * l[x] + k[4 * x + 1] * uv[2 * x] + k[4 * x + 2] * uv[2 * x + 1] + k[4 * x + 3];
+            v = v < 0.f ? 0.f : v > 255.f ? 255.f : v;
+            m[x] = (uint8_t)(v + 0.5f);
+        }
+    }
+    cv::resize(st->mask_uv, st->mask_y, cv::Size(fw, fh), 0, 0, cv::INTER_LINEAR);
 }
 
 /* out = bg + (fg - bg) * m / 256, m 0..255 mapped to 0..256. */
@@ -392,16 +498,16 @@ static GstFlowReturn gst_sp12_blur_transform_frame_ip(GstVideoFilter *filter, Gs
     gint64 t0 = g_get_monotonic_time();
     const bool image = want_image && update_image(self, fw, fh);
     const bool seg_now = !st->have_mask || st->frame_no % interval == 0;
-    /* 8x down, bilinear: 0.07 ms against 1.1 ms for INTER_AREA. The blur
-     * needs it every frame, the segmenter only when it runs. */
-    if (!image || seg_now) {
+    /* 8x down, bilinear: 0.07 ms against 1.1 ms for INTER_AREA; only the
+     * blur uses it. */
+    if (!image) {
         cv::resize(y_io, st->ys, cv::Size(std::max(2, fw / 8), std::max(2, fh / 8)), 0, 0, cv::INTER_LINEAR);
         cv::resize(uv_io, st->uvs, cv::Size(std::max(1, fw / 16), std::max(1, fh / 16)), 0, 0, cv::INTER_LINEAR);
     }
 
     gint64 t1 = g_get_monotonic_time();
     if (seg_now) {
-        update_mask(self, fw, fh, image);
+        update_mask(self, y_io, uv_io, fw, fh);
         st->n_seg++;
     }
     gint64 t2 = g_get_monotonic_time();

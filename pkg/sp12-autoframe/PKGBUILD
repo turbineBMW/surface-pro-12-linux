@@ -17,7 +17,7 @@
 # ../../userspace; both models come from OpenCV Zoo.
 
 pkgname=sp12-autoframe
-pkgver=0.11
+pkgver=0.12
 pkgrel=1
 pkgdesc="Surface Pro 12 (Intel): automatic framing (face-following crop) and background blur or replacement for the front camera through the ISP relay"
 arch=('x86_64')

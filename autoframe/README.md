@@ -31,17 +31,19 @@ path, kept for hardware without the patched HAL).
   with framing off; needs sp12-camera-hal 2025.12.10-10).
 - `src/gstsp12blur.cpp`: background blur (0.10), in place on the 1080p
   output: a person mask from PP-HumanSeg on the NPU every `interval` frames
-  (smoothed over time, feathered), and the frame mixed by it with a copy
+  (smoothed over time; 0.12: 16:9 448x256 input, edges refined by a colour
+  guided filter), and the frame mixed by it with a copy
   shrunk 8x, stack-blurred and scaled back. Properties: `enable` (off),
   `device`, `model`, `strength` (1-20, 5), `interval` (2), `control-file`
   (`background=off|blur|image`, older `blur=on|off`, `blur-strength=N`),
   `cache-dir`, `background` (`blur`/`image`, 0.11) and `image-file` (raw NV12
   at the video's size and colour, `/run/sp12/background.nv12`). Off, it is in
-  passthrough and loads nothing. Blur costs about 3 ms per frame, a picture
-  about 1 ms (relay CPU +6 % and +3 % of a core). The relay never decodes an
+  passthrough and loads nothing. Blur costs about 4.5 ms per frame, a picture
+  about 4 ms (the mask, 3.5 ms on average, includes 1.2 ms of NPU wait). The relay never decodes an
   image: `sp12-autoframe --background-image` converts it with ffmpeg.
-- `src/segmenter.{h,cpp}`: PP-HumanSeg through OpenVINO (192x192, person
-  probability).
+- `src/segmenter.{h,cpp}`: PP-HumanSeg through OpenVINO (person
+  probability). The model's Resize ops have fixed 192x192 sizes; they are
+  rewritten as scale factors at load, so it runs at any multiple of 32.
 - `src/ovutil.h`: shared OpenVINO setup: u8 BGR input converted on the
   device, the model cache (`cache-dir`, default `$CACHE_DIRECTORY` from the
   unit's `CacheDirectory=sp12-autoframe`, so the NPU compile happens once).

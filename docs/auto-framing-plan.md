@@ -461,3 +461,20 @@ band of the real room that a blur hides: a higher mask threshold made the
 person see-through (person probability often peaks near 0.75), so the mask
 is shrunk by one 192-grid cell (~10 px at 1080p) and feathered less instead.
 
+**Sharper edges (0.12).** That erode cut off ears, the square 192x192 input
+(each cell ~10x6 px of 1080p, squashed) missed the gap between ear and head,
+and the bilinear upscale left arms soft. Now:
+- The model runs at 448x256 (16:9). Its Resize ops carry fixed sizes for
+  192x192, so `reshape` failed ("Argument shapes are inconsistent"); the
+  segmenter rewrites them as scale factors at load. NPU 2.2 ms (1.4 ms at
+  320x192, which looked almost as good).
+- A colour guided filter (He et al., radius 3, eps 1e-3 on the 448x256 BGR
+  input) fits mask = a . BGR + b per window. The model is rewritten for
+  NV12 (OpenCV's YUV2BGR is linear) and applied at chroma size to the real
+  frame, then scaled up for Y. A luma-only guide failed where wall and skin
+  have the same brightness (above the ear) and smeared a black shirt into a
+  black TV; colour fixed the first and the second is ambiguous either way.
+  Applying at full size looked the same and cost 2 ms more.
+- No erode, no feather. Offline per mask run: shrinks 0.7 ms, NPU 2.3,
+  guided filter and apply 2.2-3; 7 ms every second frame against ~4 before.
+

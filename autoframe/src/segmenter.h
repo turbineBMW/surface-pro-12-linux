@@ -1,5 +1,6 @@
 // Person segmentation through OpenVINO (NPU, GPU or CPU): PP-HumanSeg v1
-// lite from OpenCV Zoo, 192x192, two-class logits (background, person).
+// lite from OpenCV Zoo, two-class logits (background, person). Trained at
+// 192x192; runs at any size that is a multiple of 32.
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <memory>
