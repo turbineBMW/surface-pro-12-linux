@@ -11,13 +11,15 @@
 # (front and rear) in place, so their output videoconvert passes through, and
 # sp12isplock lets only one camera at a time stream through the ISP. sp12blur
 # (0.10) blurs the background behind the person, PP-HumanSeg on the NPU, off
-# until `sp12-autoframe --blur on`. Sources: ../../autoframe and
+# until `sp12-autoframe --blur on`; 0.11 can replace it with a picture
+# (`--background-image FILE`, converted by ffmpeg so the relay never decodes
+# an image). Sources: ../../autoframe and
 # ../../userspace; both models come from OpenCV Zoo.
 
 pkgname=sp12-autoframe
-pkgver=0.10
+pkgver=0.11
 pkgrel=1
-pkgdesc="Surface Pro 12 (Intel): automatic framing (face-following crop) and background blur for the front camera through the ISP relay"
+pkgdesc="Surface Pro 12 (Intel): automatic framing (face-following crop) and background blur or replacement for the front camera through the ISP relay"
 arch=('x86_64')
 url="https://github.com/turbineBMW/surface-pro-12-linux"
 license=('MIT' 'Apache-2.0')
@@ -31,7 +33,8 @@ license=('MIT' 'Apache-2.0')
 depends=('gstreamer' 'gst-plugins-base-libs' 'openvino-intel-npu-plugin'
          'opencv>=5.1' 'opencv<5.2' 'openvino>=2026.4.1' 'openvino<2026.4.2'
          'sp12-camera-hal>=2025.12.10-9' 'v4l2-relayd' 'intel-npu-driver')
-optdepends=('openvino-intel-gpu-plugin: GPU fallback for the face detector')
+optdepends=('openvino-intel-gpu-plugin: GPU fallback for the face detector'
+            'ffmpeg: picture backgrounds (sp12-autoframe --background-image)')
 makedepends=('meson' 'ninja' 'pkgconf')
 backup=('etc/v4l2-relayd.d/sp12-front-autoframe.env' 'etc/v4l2-relayd.d/sp12-rear-bt601.env')
 install=sp12-autoframe.install

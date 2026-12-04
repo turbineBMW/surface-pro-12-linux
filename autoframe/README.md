@@ -34,8 +34,12 @@ path, kept for hardware without the patched HAL).
   (smoothed over time, feathered), and the frame mixed by it with a copy
   shrunk 8x, stack-blurred and scaled back. Properties: `enable` (off),
   `device`, `model`, `strength` (1-20, 5), `interval` (2), `control-file`
-  (`blur=on|off`, `blur-strength=N`), `cache-dir`. Off, it is in passthrough
-  and loads nothing. About 3 ms per frame on (7-9 % of a core at 30 fps).
+  (`background=off|blur|image`, older `blur=on|off`, `blur-strength=N`),
+  `cache-dir`, `background` (`blur`/`image`, 0.11) and `image-file` (raw NV12
+  at the video's size and colour, `/run/sp12/background.nv12`). Off, it is in
+  passthrough and loads nothing. Blur costs about 3 ms per frame, a picture
+  about 1 ms (relay CPU +6 % and +3 % of a core). The relay never decodes an
+  image: `sp12-autoframe --background-image` converts it with ffmpeg.
 - `src/segmenter.{h,cpp}`: PP-HumanSeg through OpenVINO (192x192, person
   probability).
 - `src/ovutil.h`: shared OpenVINO setup: u8 BGR input converted on the
@@ -69,14 +73,17 @@ path, kept for hardware without the patched HAL).
 - `../userspace/omarchy/plugins/sp12.autoframe`: Omarchy bar widget (Quickshell
   QML): a camera icon in the bar (right-click switches), and a popup with
   Follow me / Full view, Loose / Normal / Tight presets, sliders for face
-  size, zoom limit, headroom, speed and hold, background blur and its
-  strength, the detection-box overlay and a reset. It watches `/run/sp12/autoframe` and drives everything through the
+  size, zoom limit, headroom, speed and hold, the background (Off / Blur /
+  Image, the blur strength, a grid of the pictures in
+  `~/.config/sp12/backgrounds`), the detection-box overlay and a reset. It watches `/run/sp12/autoframe` and drives everything through the
   tool, so CLI and widget stay in sync. `sp12-autoframe plugin install` copies
   it to `~/.config/omarchy/plugins` and enables it; `omarchy-shell
   sp12.autoframe open|close|toggle` summons it.
 - `../userspace/usr/local/bin/sp12-autoframe`: user-side control
   (`auto|off|toggle|status|restore`, `--face F`, `--zoom N`, `--headroom H`,
   `--speed S`, `--hold T`, `--boxes on|off`, `--face-ae on|off`,
+  `--background off|blur|image`, `--background-image FILE` (kept in
+  `~/.config/sp12/backgrounds`, rebuilt into `/run` at login),
   `--blur on|off|toggle`, `--blur-strength N`) through `/run/sp12/autoframe`,
   re-read by the element within a second, and saved to
   `~/.config/sp12/autoframe.conf`.

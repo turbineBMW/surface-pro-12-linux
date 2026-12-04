@@ -449,3 +449,15 @@ First cut used INTER_AREA at quarter size and a Gaussian: 6.3 ms.
 Gotcha: `GstBaseTransform` calls `transform_ip` in passthrough unless
 `transform_ip_on_passthrough = FALSE`; without it "off" kept blurring.
 
+**Picture backgrounds (0.11).** `background=image` mixes the frame with a raw
+NV12 picture instead of the blur. The relay runs as root with `/home`
+inaccessible, and decoding user-supplied image files as root is an attack
+surface, so `sp12-autoframe --background-image` converts the picture with
+ffmpeg (cover-scale, centre crop, BT.709 limited range, the colour at that
+point of the relay) into `/run/sp12/background.nv12`; the element only checks
+its size and reads it. Skipping the shrink and blur makes it about 1 ms per
+frame (live relay CPU 16 % off, 19 % picture, 22 % blur). A picture shows a
+band of the real room that a blur hides: a higher mask threshold made the
+person see-through (person probability often peaks near 0.75), so the mask
+is shrunk by one 192-grid cell (~10 px at 1080p) and feathered less instead.
+
