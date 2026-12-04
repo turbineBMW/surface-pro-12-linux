@@ -17,15 +17,24 @@ public:
     ~Segmenter();
     int width() const { return w_; }
     int height() const { return h_; }
+    // Output probability map size (H/4 x W/4 when the model's final 4x upscale
+    // is cut off so the NPU returns compact logits directly).
+    int out_width() const { return out_w_; }
+    int out_height() const { return out_h_; }
     const std::string& device() const { return device_; }
-    // bgr: CV_8UC3, exactly width x height. prob: CV_32F, same size, the
-    // probability that each pixel is a person (0..1).
+    // Asynchronous interface so CPU work (guided-filter guide prep, blur) can
+    // overlap with NPU execution on the same frame.
+    // bgr: CV_8UC3, exactly width x height.
+    void start(const cv::Mat& bgr);
+    // Waits for start() and fills prob (CV_32F, out_width x out_height, 0..1).
+    void wait(cv::Mat& prob);
     void infer(const cv::Mat& bgr, cv::Mat& prob);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     int w_, h_;
+    int out_w_, out_h_;
     std::string device_;
 };
 

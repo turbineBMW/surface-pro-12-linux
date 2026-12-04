@@ -478,3 +478,37 @@ and the bilinear upscale left arms soft. Now:
 - No erode, no feather. Offline per mask run: shrinks 0.7 ms, NPU 2.3,
   guided filter and apply 2.2-3; 7 ms every second frame against ~4 before.
 
+**Accuracy, reactivity and efficiency (0.13).** Inspecting the ONNX graph and
+running the 90-frame motion clip uncovered three root causes behind the lag
+and remaining edge errors:
+- **Double-softmax bug & compact NPU output:** PP-HumanSeg's ONNX graph
+  already ends in `Interpolate(4x) -> Transpose -> Softmax -> Transpose`, so
+  applying `sigmoid(l1 - l0)` in `segmenter.cpp` squashed `[0, 1]` into
+  `[0.269, 0.731]` (explaining why background sat near 0.3 and person peaked
+  near 0.75, never reaching 1.0). Stripping those four tail ops cuts output
+  transfer 16x (raw logits at H/4 x W/4) and restores the full `0..1`
+  probability range.
+- **Receptive field & false positives:** `448x256` exceeded PP-HumanSeg's
+  trained 192-px receptive field, breaking up extended arms and turning
+  small background objects (chandeliers, ceiling fans) into false positives.
+  `384x224` (output `96x56`, 1.0 ms on NPU) keeps arms solid and ears sharp;
+  a 4-connected small-island cleanup on `96x56` (with a 2-px dilated kill
+  mask) removes remaining background specks and their skirts.
+- **Reactivity:** `interval` defaults to **1** (every frame: 30 Hz bright,
+  15 Hz dim instead of 7.5 Hz) and temporal smoothing is motion-adaptive
+  (`alpha = 0.35` when still, ramping to `1.0` for `|dp| >= 0.25`),
+  eliminating ghosting and trailing wall crescents on fast movement. Control
+  and image files are polled every 5 frames using full `st_mtim` + `st_ino`.
+- **Colour fidelity & fast full-1080p guided filter:** the segmenter and
+  guide now use exact 2x2 area-shrunk **4:4:4 BT.709** chroma (fixing the 4x
+  chroma downscale and nearest-neighbor 2x2 blocking). NPU inference runs
+  asynchronously while the CPU prepares the 1/8-size (`240x135`, radius 2,
+  eps `5e-4`) planar guided-filter guide and inverse covariance (plus the
+  area-averaged blur background in blur mode). The BT.709 linear model (with
+  post-filter contrast tightening `0.20..0.85` image / `0.10..0.85` blur) is
+  evaluated and blended in place at **full 1920x1080 luma resolution** with
+  exact per-cell tile skipping (pure-FG untouched, pure-BG `memcpy`, edge
+  tiles evaluated per pixel). Offline at 1080p: **3.20 ms/frame** image,
+  **3.27 ms/frame** blur with segmentation on every frame (vs 3.83 / 4.37 ms
+  at `interval=2` and 7.35 ms at `interval=1` in 0.12).
+
