@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "framing.h"
+#include "ovutil.h"
 #include "yunet.h"
 
 GST_DEBUG_CATEGORY_STATIC(gst_sp12_autoframe_debug);
@@ -66,6 +67,7 @@ typedef struct _GstSp12AutoFrame {
     gchar *active_array;       /* "WxH" sensor active array, ISP mode */
     gint isp_latency;          /* frames between a zoom-region update and its effect */
     gboolean face_ae;          /* send faces upstream as face-regions (face-based 3A) */
+    gchar *cache_dir;          /* OpenVINO model cache, "" for none */
     /* state */
     State *st;
 } GstSp12AutoFrame;
@@ -94,6 +96,7 @@ enum {
     PROP_ACTIVE_ARRAY,
     PROP_ISP_LATENCY,
     PROP_FACE_AE,
+    PROP_CACHE_DIR,
 };
 
 enum { MODE_CROP = 0, MODE_ISP = 1 };
@@ -166,6 +169,7 @@ static void gst_sp12_autoframe_set_property(GObject *object, guint prop_id, cons
     }
     case PROP_ISP_LATENCY: self->isp_latency = g_value_get_int(value); break;
     case PROP_FACE_AE: self->face_ae = g_value_get_boolean(value); break;
+    case PROP_CACHE_DIR: g_free(self->cache_dir); self->cache_dir = g_value_dup_string(value); break;
     default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec); break;
     }
     apply_params(self);
@@ -195,6 +199,7 @@ static void gst_sp12_autoframe_get_property(GObject *object, guint prop_id, GVal
     case PROP_ACTIVE_ARRAY: g_value_set_string(value, self->active_array); break;
     case PROP_ISP_LATENCY: g_value_set_int(value, self->isp_latency); break;
     case PROP_FACE_AE: g_value_set_boolean(value, self->face_ae); break;
+    case PROP_CACHE_DIR: g_value_set_string(value, self->cache_dir); break;
     default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec); break;
     }
     GST_OBJECT_UNLOCK(self);
@@ -209,6 +214,7 @@ static void gst_sp12_autoframe_finalize(GObject *object) {
     g_free(self->device);
     g_free(self->model);
     g_free(self->control_file);
+    g_free(self->cache_dir);
     G_OBJECT_CLASS(gst_sp12_autoframe_parent_class)->finalize(object);
 }
 
@@ -364,6 +370,7 @@ static gboolean gst_sp12_autoframe_start(GstBaseTransform *trans) {
     std::string model = self->model ? self->model : DEFAULT_MODEL;
     std::string want = self->device ? self->device : DEFAULT_DEVICE;
     int dw = self->det_width, dh = self->det_height;
+    std::string cache = self->cache_dir ? self->cache_dir : "";
     GST_OBJECT_UNLOCK(self);
     /* The per-frame OpenCV work is ~2 ms; spreading it over a thread pool
      * costs more in wake-ups than it saves (13 idle-spinning workers measured). */
@@ -372,7 +379,7 @@ static gboolean gst_sp12_autoframe_start(GstBaseTransform *trans) {
     std::string err;
     for (const char *dev : order) {
         try {
-            st->det.reset(new sp12::YuNet(model, dev, dw, dh));
+            st->det.reset(new sp12::YuNet(model, dev, dw, dh, cache));
             break;
         } catch (const std::exception &e) {
             err = e.what();
@@ -383,7 +390,8 @@ static gboolean gst_sp12_autoframe_start(GstBaseTransform *trans) {
         GST_ELEMENT_ERROR(self, LIBRARY, INIT, ("Face detector unavailable"), ("%s: %s", model.c_str(), err.c_str()));
         return FALSE;
     }
-    GST_INFO_OBJECT(self, "face detector %s on %s, %dx%d", model.c_str(), st->det->device().c_str(), dw, dh);
+    GST_INFO_OBJECT(self, "face detector %s on %s, %dx%d, cache %s", model.c_str(), st->det->device().c_str(), dw, dh,
+                    cache.empty() ? "off" : cache.c_str());
     st->frame_no = 0;
     st->t_det = st->t_crop = 0;
     st->n_timed = 0;
@@ -690,6 +698,8 @@ static void gst_sp12_autoframe_class_init(GstSp12AutoFrameClass *klass) {
         g_param_spec_int("isp-latency", "ISP latency", "Frames between sending a zoom-region and seeing it in the output (ISP mode)", 0, 30, 2, flags));
     g_object_class_install_property(gobject_class, PROP_FACE_AE,
         g_param_spec_boolean("face-ae", "Face AE", "Send detected faces upstream as icamerasrc face-regions, for face-based exposure (also with framing off)", TRUE, flags));
+    g_object_class_install_property(gobject_class, PROP_CACHE_DIR,
+        g_param_spec_string("cache-dir", "Cache directory", "OpenVINO model cache (default: $CACHE_DIRECTORY, set by systemd's CacheDirectory=; empty for none)", NULL, flags));
 
     gst_element_class_set_static_metadata(element_class, "Surface Pro 12 automatic framing", "Filter/Effect/Video",
         "Crops and scales NV12 video to follow faces (YuNet on the NPU through OpenVINO)",
@@ -725,6 +735,7 @@ static void gst_sp12_autoframe_init(GstSp12AutoFrame *self) {
     self->active_array = g_strdup("3844x2640");
     self->isp_latency = 2;
     self->face_ae = TRUE;
+    self->cache_dir = sp12_default_cache_dir();
     self->st = new State();
     apply_params(self);
     gst_base_transform_set_passthrough(GST_BASE_TRANSFORM(self), FALSE);
@@ -732,12 +743,13 @@ static void gst_sp12_autoframe_init(GstSp12AutoFrame *self) {
 }
 
 gboolean gst_sp12_bt601_register(GstPlugin *plugin);   /* gstsp12bt601.cpp */
+gboolean gst_sp12_blur_register(GstPlugin *plugin);    /* gstsp12blur.cpp */
 gboolean gst_sp12_isplock_register(GstPlugin *plugin); /* gstsp12isplock.cpp */
 
 static gboolean plugin_init(GstPlugin *plugin) {
     GST_DEBUG_CATEGORY_INIT(gst_sp12_autoframe_debug, "sp12autoframe", 0, "Surface Pro 12 automatic framing");
     return gst_element_register(plugin, "sp12autoframe", GST_RANK_NONE, GST_TYPE_SP12_AUTOFRAME) &&
-           gst_sp12_bt601_register(plugin) && gst_sp12_isplock_register(plugin);
+           gst_sp12_bt601_register(plugin) && gst_sp12_isplock_register(plugin) && gst_sp12_blur_register(plugin);
 }
 
 #define PACKAGE "sp12-autoframe"

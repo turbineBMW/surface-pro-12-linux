@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <openvino/openvino.hpp>
+#include "ovutil.h"
 
 namespace sp12 {
 
@@ -15,11 +16,14 @@ struct YuNet::Impl {
 static const int STRIDES[] = {8, 16, 32};
 
 YuNet::YuNet(const std::string& model, const std::string& device, int width, int height,
-             float score_thr, float nms_thr)
+             const std::string& cache_dir, float score_thr, float nms_thr)
     : impl_(new Impl), w_(width), h_(height), score_thr_(score_thr), nms_thr_(nms_thr) {
     auto m = impl_->core.read_model(model);
     m->reshape({{m->inputs()[0].get_any_name(), ov::PartialShape{1, 3, height, width}}});
-    impl_->cm = impl_->core.compile_model(m, device);
+    // YuNet takes BGR 0..255 as float NCHW: let the device convert the u8
+    // NHWC frame, instead of a per-pixel loop on the CPU.
+    m = u8_bgr_input(m, false);
+    impl_->cm = compile_cached(impl_->core, m, device, cache_dir);
     impl_->req = impl_->cm.create_infer_request();
     device_ = device;
 }
@@ -28,18 +32,7 @@ YuNet::~YuNet() = default;
 
 std::vector<Det> YuNet::infer(const cv::Mat& bgr) {
     CV_Assert(bgr.type() == CV_8UC3 && bgr.cols == w_ && bgr.rows == h_);
-    ov::Tensor in = impl_->req.get_input_tensor();
-    float* p = in.data<float>();
-    const int plane = w_ * h_;
-    for (int y = 0; y < h_; y++) {
-        const uint8_t* row = bgr.ptr<uint8_t>(y);
-        float* o = p + y * w_;
-        for (int x = 0; x < w_; x++) {
-            o[x] = row[3 * x];
-            o[x + plane] = row[3 * x + 1];
-            o[x + 2 * plane] = row[3 * x + 2];
-        }
-    }
+    copy_to_tensor(bgr, impl_->req.get_input_tensor());
     impl_->req.infer();
     std::vector<Det> dets;
     for (int s : STRIDES) {

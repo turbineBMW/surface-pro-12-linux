@@ -418,3 +418,34 @@ needed for power.
    picture, not a wedged ISP). Data passes through untouched.
    `autoframe/tools/relay-stop-test.sh` runs the start/stop sessions, with
    an optional background stream on the other camera.
+
+## 8. NPU: what else it can carry, and background blur (2026-12-03, 0.10)
+
+**Benchmark** (OpenVINO GenAI 2026.5, whole-system watts on battery): on this
+machine the Xe3 GPU beats the NPU on speed and roughly matches or beats it on
+energy for bursty work: Whisper large-v3-turbo 40x vs 3.8x real time,
+Phi-3.5-mini 44.6 vs 36.5 tok/s, Qwen3-0.6B embeddings 117 vs 32 docs/s.
+The NPU's place is small models that run on every frame, which is what the
+relay does. Detection here is ~2 % of a core; the relay's CPU is pixels.
+
+**Compile cache.** The face detector was compiled at every camera open. The
+relay drop-in now sets `CacheDirectory=sp12-autoframe`; both models compile
+once into `/var/cache/sp12-autoframe`. YuNet takes u8 BGR, converted on the
+device (OpenVINO pre-processing), instead of a per-pixel float loop.
+
+**NPU runtime PM.** The NPU's autosuspend delay is 100 ms. Over 20 s streams
+it stayed active throughout at 30 fps and slept 1.1-1.6 s in dimmer light
+(detection every 133 ms at 15 fps); no visible effect, left alone.
+
+**Background blur: `sp12blur`**, after the crop at 1080p, off by default
+(`sp12-autoframe --blur on`, or the bar panel). PP-HumanSeg 192x192 on the NPU
+every second frame (1.1 ms on the NPU, 15 ms on the CPU), its probability
+mapped through smoothstep(0.45, 0.75) (background sits near 0.3), smoothed
+over time and feathered. Background = frame shrunk 8x bilinear, `stackBlur`,
+scaled back; the blend loop needs `-fvect-cost-model=dynamic` to vectorise
+at makepkg's -O2 (2.6 -> 0.55 ms). Offline per frame: blur+blend 1.8 ms,
+segmentation 1.2 ms on average; live, relay CPU 27-32 % off vs 36-39 % on.
+First cut used INTER_AREA at quarter size and a Gaussian: 6.3 ms.
+Gotcha: `GstBaseTransform` calls `transform_ip` in passthrough unless
+`transform_ip_on_passthrough = FALSE`; without it "off" kept blurring.
+

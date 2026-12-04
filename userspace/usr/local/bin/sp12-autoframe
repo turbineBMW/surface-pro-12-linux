@@ -5,7 +5,7 @@
 #
 #   sp12-autoframe [auto|off|toggle|status|restore] [--face F] [--zoom N]
 #                  [--headroom H] [--speed S] [--hold T] [--boxes on|off]
-#                  [--face-ae on|off]
+#                  [--face-ae on|off] [--blur on|off|toggle] [--blur-strength N]
 #   sp12-autoframe plugin install|remove   the Omarchy bar widget (sp12.autoframe)
 #
 #   --face F      face height as a fraction of the frame: 0.30 default
@@ -16,6 +16,10 @@
 #   --hold T      seconds to hold the shot after you leave (3)
 #   --face-ae on|off  expose for the detected face(s), also with framing off
 #                 (on by default; the faces go to the camera HAL's 3A)
+#   --blur on|off|toggle  blur the background behind you (person
+#                 segmentation on the NPU; off by default, independent of
+#                 framing)
+#   --blur-strength N  blur radius, 1 (soft) .. 20 (heavy); 5 default
 #
 # Writes /run/sp12/autoframe, which the relay re-reads within a second, so the
 # change applies to the running camera, and saves the same settings to
@@ -37,7 +41,7 @@ current() {
 declare -A kv
 while IFS='=' read -r k v; do [[ -n $k && $k != mode ]] && kv[$k]=$v; done < <(grep '=' "$ctl" 2>/dev/null || true)
 
-usage() { echo "usage: sp12-autoframe [auto|off|toggle|status|restore] [--face F] [--zoom N] [--headroom H] [--speed S] [--hold T] [--boxes on|off] [--face-ae on|off]" >&2; exit 2; }
+usage() { echo "usage: sp12-autoframe [auto|off|toggle|status|restore] [--face F] [--zoom N] [--headroom H] [--speed S] [--hold T] [--boxes on|off] [--face-ae on|off] [--blur on|off|toggle] [--blur-strength N]" >&2; exit 2; }
 
 plugin_id=sp12.autoframe
 plugin_src=/usr/share/sp12/omarchy/plugins/$plugin_id
@@ -86,6 +90,15 @@ while [[ $# -gt 0 ]]; do
 	--hold) kv[hold-time]=$(num "${2:-}"); shift ;;
 	--boxes) kv[draw-boxes]=$([[ ${2:-} == on ]] && echo 1 || echo 0); shift ;;
 	--face-ae) kv[face-ae]=$([[ ${2:-} == on ]] && echo 1 || echo 0); shift ;;
+	--blur)
+		case "${2:-}" in
+		on | off) kv[blur]=$2 ;;
+		toggle) [[ ${kv[blur]:-off} == on ]] && kv[blur]=off || kv[blur]=on ;;
+		*) usage ;;
+		esac
+		shift
+		;;
+	--blur-strength) kv[blur-strength]=$(num "${2:-}"); shift ;;
 	*) usage ;;
 	esac
 	shift
