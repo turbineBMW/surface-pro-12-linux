@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "sp12.autoframe",
   "name": "Camera framing",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "sp12",
-  "description": "Automatic framing of the Surface Pro 12 front camera: follow faces or show the full view, and tune how tight, how high, how fast",
+  "description": "Automatic framing of the Surface Pro 12 front camera: follow faces or show the full view, tune how tight, how high, how fast, and blur the background",
   "kinds": [
     "bar-widget"
   ],

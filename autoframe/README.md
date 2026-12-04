@@ -29,6 +29,18 @@ path, kept for hardware without the patched HAL).
   `detect-interval`, `control-file`, `draw-boxes`, `face-ae` (send the
   faces upstream as icamerasrc `face-regions` for face-based exposure, also
   with framing off; needs sp12-camera-hal 2025.12.10-10).
+- `src/gstsp12blur.cpp`: background blur (0.10), in place on the 1080p
+  output: a person mask from PP-HumanSeg on the NPU every `interval` frames
+  (smoothed over time, feathered), and the frame mixed by it with a copy
+  shrunk 8x, stack-blurred and scaled back. Properties: `enable` (off),
+  `device`, `model`, `strength` (1-20, 5), `interval` (2), `control-file`
+  (`blur=on|off`, `blur-strength=N`), `cache-dir`. Off, it is in passthrough
+  and loads nothing. About 3 ms per frame on (7-9 % of a core at 30 fps).
+- `src/segmenter.{h,cpp}`: PP-HumanSeg through OpenVINO (192x192, person
+  probability).
+- `src/ovutil.h`: shared OpenVINO setup: u8 BGR input converted on the
+  device, the model cache (`cache-dir`, default `$CACHE_DIRECTORY` from the
+  unit's `CacheDirectory=sp12-autoframe`, so the NPU compile happens once).
 - `src/framing.h`: the controller (target box, dead zone, critically damped
   spring, presence hysteresis, hold). `proto/framing.py` is the same thing in
   Python; keep them in step.
@@ -57,14 +69,15 @@ path, kept for hardware without the patched HAL).
 - `../userspace/omarchy/plugins/sp12.autoframe`: Omarchy bar widget (Quickshell
   QML): a camera icon in the bar (right-click switches), and a popup with
   Follow me / Full view, Loose / Normal / Tight presets, sliders for face
-  size, zoom limit, headroom, speed and hold, the detection-box overlay and a
-  reset. It watches `/run/sp12/autoframe` and drives everything through the
+  size, zoom limit, headroom, speed and hold, background blur and its
+  strength, the detection-box overlay and a reset. It watches `/run/sp12/autoframe` and drives everything through the
   tool, so CLI and widget stay in sync. `sp12-autoframe plugin install` copies
   it to `~/.config/omarchy/plugins` and enables it; `omarchy-shell
   sp12.autoframe open|close|toggle` summons it.
 - `../userspace/usr/local/bin/sp12-autoframe`: user-side control
   (`auto|off|toggle|status|restore`, `--face F`, `--zoom N`, `--headroom H`,
-  `--speed S`, `--hold T`, `--boxes on|off`, `--face-ae on|off`) through `/run/sp12/autoframe`,
+  `--speed S`, `--hold T`, `--boxes on|off`, `--face-ae on|off`,
+  `--blur on|off|toggle`, `--blur-strength N`) through `/run/sp12/autoframe`,
   re-read by the element within a second, and saved to
   `~/.config/sp12/autoframe.conf`.
 
@@ -80,10 +93,21 @@ GST_PLUGIN_PATH=build gst-launch-1.0 filesrc location=/tmp/x/front.nv12 ! \
   video/x-raw,width=960,height=540 ! videoconvert ! pngenc ! multifilesink location=/tmp/x/out-%03d.png
 ```
 
-`GST_DEBUG=sp12autoframe:5` logs the per-frame cost every 300 frames.
+`GST_DEBUG=sp12autoframe:5` logs the per-frame cost every 300 frames;
+`GST_DEBUG=sp12blur:5` the same for the blur. The blur on its own:
+
+```sh
+GST_PLUGIN_PATH=build gst-launch-1.0 filesrc location=/tmp/x/front.nv12 ! \
+  rawvideoparse format=nv12 width=1920 height=1080 framerate=30/1 ! \
+  sp12blur enable=true model=/usr/share/sp12/human_segmentation_pphumanseg_2023mar.onnx ! \
+  videoconvert ! pngenc ! multifilesink location=/tmp/x/blur-%03d.png
+```
 
 ## Model
 
-YuNet `face_detection_yunet_2023mar.onnx` (OpenCV Zoo, Apache-2.0). The dev
-install copies the one `irlume` ships; the package will carry its own copy.
-Nothing from Microsoft's effect pack is used.
+YuNet `face_detection_yunet_2023mar.onnx` and PP-HumanSeg
+`human_segmentation_pphumanseg_2023mar.onnx` (both OpenCV Zoo, Apache-2.0,
+pinned to one commit in the PKGBUILD). Nothing from Microsoft's effect pack
+is used. For the blur, MediaPipe's selfie segmenters do not load in OpenVINO
+(custom `Convolution2DTransposeBias` op) and MODNet missed half the body in
+low light and costs 8-30 ms on this NPU; PP-HumanSeg takes 1.1 ms.

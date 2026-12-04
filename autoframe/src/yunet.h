@@ -12,8 +12,10 @@ namespace sp12 {
 class YuNet {
 public:
     // Throws std::exception on failure (missing model, device not found).
+    // cache_dir: OpenVINO model cache ("" for none); saves the compile on
+    // every camera open after the first.
     YuNet(const std::string& model, const std::string& device, int width, int height,
-          float score_thr = 0.6f, float nms_thr = 0.3f);
+          const std::string& cache_dir = "", float score_thr = 0.6f, float nms_thr = 0.3f);
     ~YuNet();
     int width() const { return w_; }
     int height() const { return h_; }

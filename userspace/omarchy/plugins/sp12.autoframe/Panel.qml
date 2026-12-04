@@ -6,7 +6,8 @@ import qs.Ui
 
 // Surface Pro 12 front camera: automatic framing (sp12-autoframe). Bar button
 // + popup: follow faces or show the whole field of view, and the settings
-// (framing tightness, zoom limit, headroom, speed, hold) as sliders.
+// (framing tightness, zoom limit, headroom, speed, hold) as sliders, and
+// background blur (sp12blur, person segmentation on the NPU) with its strength.
 //
 // State is /run/sp12/autoframe (key=value, written by the sp12-autoframe
 // tool, read by the sp12autoframe element in the camera relay within a
@@ -23,7 +24,7 @@ Panel {
   readonly property string tool: "sp12-autoframe"
 
   // Element defaults (gstsp12autoframe.cpp); shown when the file has no value.
-  readonly property var defaults: ({ face: 0.30, zoom: 2.0, headroom: 0.12, speed: 4.0, hold: 3.0 })
+  readonly property var defaults: ({ face: 0.30, zoom: 2.0, headroom: 0.12, speed: 4.0, hold: 3.0, blurStrength: 5 })
 
   property bool available: false
   property bool following: true
@@ -33,6 +34,8 @@ Panel {
   property real speed: defaults.speed
   property real hold: defaults.hold
   property bool boxes: false
+  property bool blur: false
+  property real blurStrength: defaults.blurStrength
 
   readonly property var presets: [
     { label: "Loose", face: 0.22, detail: "Room around you, more of the desk" },
@@ -42,13 +45,14 @@ Panel {
 
   readonly property bool atDefaults: Math.abs(face - defaults.face) < 0.005 && Math.abs(zoom - defaults.zoom) < 0.05
     && Math.abs(headroom - defaults.headroom) < 0.005 && Math.abs(speed - defaults.speed) < 0.05
-    && Math.abs(hold - defaults.hold) < 0.05 && !boxes
+    && Math.abs(hold - defaults.hold) < 0.05 && !boxes && Math.abs(blurStrength - defaults.blurStrength) < 0.5
 
   readonly property string barText: following ? "󰄀" : "󰄁"
   readonly property string statusText: {
     if (!available) return "Camera relay not installed"
-    if (!following) return "Full field of view"
-    return "Following · " + Math.round(face * 100) + "% face · up to " + zoom.toFixed(1) + "×"
+    var b = blur ? " · background blurred" : ""
+    if (!following) return "Full field of view" + b
+    return "Following · " + Math.round(face * 100) + "% face · up to " + zoom.toFixed(1) + "×" + b
   }
 
   // ---- the tool, one call at a time ----
@@ -76,12 +80,15 @@ Panel {
   function setSpeed(v) { speed = v; run(["--speed", v.toFixed(1)]) }
   function setHold(v) { hold = v; run(["--hold", v.toFixed(1)]) }
   function setBoxes(on) { boxes = on; run(["--boxes", on ? "on" : "off"]) }
+  function setBlur(on) { blur = on; run(["--blur", on ? "on" : "off"]) }
+  function setBlurStrength(v) { blurStrength = v; run(["--blur-strength", Math.round(v).toString()]) }
   function resetAll() {
     face = defaults.face; zoom = defaults.zoom; headroom = defaults.headroom
-    speed = defaults.speed; hold = defaults.hold; boxes = false
+    speed = defaults.speed; hold = defaults.hold; boxes = false; blurStrength = defaults.blurStrength
     run(["--face", defaults.face.toFixed(2), "--zoom", defaults.zoom.toFixed(1),
          "--headroom", defaults.headroom.toFixed(2), "--speed", defaults.speed.toFixed(1),
-         "--hold", defaults.hold.toFixed(1), "--boxes", "off"])
+         "--hold", defaults.hold.toFixed(1), "--boxes", "off",
+         "--blur-strength", defaults.blurStrength.toString()])
   }
   function quickToggle() { setFollowing(!following) }
 
@@ -100,6 +107,8 @@ Panel {
     speed = num(kv["speed"], defaults.speed)
     hold = num(kv["hold-time"], defaults.hold)
     boxes = kv["draw-boxes"] === "1" || kv["draw-boxes"] === "true"
+    blur = kv["blur"] === "on" || kv["blur"] === "1"
+    blurStrength = num(kv["blur-strength"], defaults.blurStrength)
   }
   function num(s, fallback) {
     var v = parseFloat(s)
@@ -408,6 +417,38 @@ Panel {
             value: root.hold
             format: function(v) { return v.toFixed(1) + " s" }
             onCommit: function(v) { root.setHold(v) }
+          }
+        }
+
+        // ---------- Background ----------
+        Column {
+          width: parent.width
+          spacing: Style.space(10)
+
+          PanelSectionHeader {
+            text: "BACKGROUND"
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+          }
+
+          Toggle {
+            width: parent.width
+            label: "Blur background"
+            description: "Keeps you sharp and blurs the room behind you (runs on the NPU)"
+            checked: root.blur
+            enabled: root.available
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+            onClicked: root.setBlur(!root.blur)
+          }
+
+          Setting {
+            opacity: root.blur ? 1 : 0.5
+            title: "Blur strength"
+            minimum: 1; maximum: 20; step: 1
+            value: root.blurStrength
+            format: function(v) { return v <= 3 ? "soft" : v <= 8 ? "medium" : v <= 14 ? "strong" : "heavy" }
+            onCommit: function(v) { root.setBlurStrength(v) }
           }
         }
 
