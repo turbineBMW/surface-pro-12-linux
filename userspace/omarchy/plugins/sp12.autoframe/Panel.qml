@@ -7,7 +7,8 @@ import qs.Ui
 // Surface Pro 12 front camera: automatic framing (sp12-autoframe). Bar button
 // + popup: follow faces or show the whole field of view, and the settings
 // (framing tightness, zoom limit, headroom, speed, hold) as sliders, and
-// background blur (sp12blur, person segmentation on the NPU) with its strength.
+// the background (sp12blur, person segmentation on the NPU): off, blurred, or
+// replaced with a picture from ~/.config/sp12/backgrounds.
 //
 // State is /run/sp12/autoframe (key=value, written by the sp12-autoframe
 // tool, read by the sp12autoframe element in the camera relay within a
@@ -34,8 +35,12 @@ Panel {
   property real speed: defaults.speed
   property real hold: defaults.hold
   property bool boxes: false
-  property bool blur: false
+  property string background: "off"      // off | blur | image
+  property string backgroundImage: ""     // path in backgroundDir
   property real blurStrength: defaults.blurStrength
+  property var backgroundImages: []
+  readonly property string backgroundDir: Quickshell.env("XDG_CONFIG_HOME") ?
+    Quickshell.env("XDG_CONFIG_HOME") + "/sp12/backgrounds" : Quickshell.env("HOME") + "/.config/sp12/backgrounds"
 
   readonly property var presets: [
     { label: "Loose", face: 0.22, detail: "Room around you, more of the desk" },
@@ -50,7 +55,7 @@ Panel {
   readonly property string barText: following ? "󰄀" : "󰄁"
   readonly property string statusText: {
     if (!available) return "Camera relay not installed"
-    var b = blur ? " · background blurred" : ""
+    var b = background === "blur" ? " · background blurred" : background === "image" ? " · background replaced" : ""
     if (!following) return "Full field of view" + b
     return "Following · " + Math.round(face * 100) + "% face · up to " + zoom.toFixed(1) + "×" + b
   }
@@ -80,7 +85,19 @@ Panel {
   function setSpeed(v) { speed = v; run(["--speed", v.toFixed(1)]) }
   function setHold(v) { hold = v; run(["--hold", v.toFixed(1)]) }
   function setBoxes(on) { boxes = on; run(["--boxes", on ? "on" : "off"]) }
-  function setBlur(on) { blur = on; run(["--blur", on ? "on" : "off"]) }
+  function setBackground(mode) {
+    // Image with nothing chosen yet: take the first picture in the folder.
+    if (mode === "image" && backgroundImage === "" && backgroundImages.length > 0) {
+      setBackgroundImage(backgroundImages[0])
+      return
+    }
+    background = mode
+    run(["--background", mode])
+  }
+  function setBackgroundImage(path) {
+    backgroundImage = path; background = "image"
+    run(["--background-image", path])
+  }
   function setBlurStrength(v) { blurStrength = v; run(["--blur-strength", Math.round(v).toString()]) }
   function resetAll() {
     face = defaults.face; zoom = defaults.zoom; headroom = defaults.headroom
@@ -107,7 +124,9 @@ Panel {
     speed = num(kv["speed"], defaults.speed)
     hold = num(kv["hold-time"], defaults.hold)
     boxes = kv["draw-boxes"] === "1" || kv["draw-boxes"] === "true"
-    blur = kv["blur"] === "on" || kv["blur"] === "1"
+    background = kv["background"] !== undefined ? kv["background"]
+      : (kv["blur"] === "on" || kv["blur"] === "1") ? "blur" : "off"
+    backgroundImage = kv["background-image"] || ""
     blurStrength = num(kv["blur-strength"], defaults.blurStrength)
   }
   function num(s, fallback) {
@@ -131,8 +150,18 @@ Panel {
     command: ["test", "-d", "/run/sp12"]
     onExited: function(code) { if (code === 0) root.available = true }
   }
-  Component.onCompleted: dirCheck.running = true
-  onOpenedChanged: if (opened) dirCheck.running = true
+  // Pictures offered as backgrounds; re-listed whenever the panel opens.
+  Process {
+    id: imageList
+    command: ["find", root.backgroundDir, "-maxdepth", "1", "-type", "f", "(",
+      "-iname", "*.jpg", "-o", "-iname", "*.jpeg", "-o", "-iname", "*.png", "-o", "-iname", "*.webp", ")"]
+    stdout: StdioCollector {
+      onStreamFinished: root.backgroundImages = text.split("\n").filter(function(l) { return l !== "" }).sort()
+    }
+  }
+
+  Component.onCompleted: { dirCheck.running = true; imageList.running = true }
+  onOpenedChanged: if (opened) { dirCheck.running = true; imageList.running = true }
 
   visible: true
   implicitWidth: button.implicitWidth
@@ -431,19 +460,91 @@ Panel {
             fontFamily: root.bar.fontFamily
           }
 
-          Toggle {
+          Row {
+            id: bgRow
             width: parent.width
-            label: "Blur background"
-            description: "Keeps you sharp and blurs the room behind you (runs on the NPU)"
-            checked: root.blur
-            enabled: root.available
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
-            onClicked: root.setBlur(!root.blur)
+            spacing: Style.space(6)
+            readonly property var modes: [
+              { value: "off", label: "Off", detail: "Show the room as it is" },
+              { value: "blur", label: "Blur", detail: "Keep you sharp, blur the room (runs on the NPU)" },
+              { value: "image", label: "Image", detail: "Replace the room with a picture (runs on the NPU)" }
+            ]
+            readonly property real cellWidth: (width - spacing * (modes.length - 1)) / modes.length
+
+            Repeater {
+              model: bgRow.modes
+              Button {
+                required property var modelData
+                width: bgRow.cellWidth
+                text: modelData.label
+                tooltipText: modelData.detail
+                fontSize: Style.font.bodySmall
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                bordered: true
+                active: root.background === modelData.value
+                enabled: root.available && (modelData.value !== "image" || root.backgroundImages.length > 0)
+                onClicked: root.setBackground(modelData.value)
+              }
+            }
+          }
+
+          Grid {
+            id: imageGrid
+            visible: root.background === "image" && root.backgroundImages.length > 0
+            width: parent.width
+            columns: 3
+            spacing: Style.space(6)
+            readonly property real cellWidth: (width - spacing * (columns - 1)) / columns
+
+            Repeater {
+              model: root.backgroundImages
+              Rectangle {
+                required property string modelData
+                width: imageGrid.cellWidth
+                height: Math.round(width * 9 / 16)
+                radius: Style.space(4)
+                color: "transparent"
+                border.width: root.backgroundImage === modelData ? 2 : 1
+                border.color: root.bar.foreground
+                opacity: root.backgroundImage === modelData ? 1 : 0.7
+                clip: true
+
+                Image {
+                  anchors.fill: parent
+                  anchors.margins: parent.border.width
+                  source: "file://" + parent.modelData
+                  sourceSize.width: 192
+                  sourceSize.height: 108
+                  fillMode: Image.PreserveAspectCrop
+                  asynchronous: true
+                }
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.setBackgroundImage(parent.modelData)
+                }
+              }
+            }
+          }
+
+          Text {
+            visible: root.backgroundImages.length === 0 || root.background === "image"
+            textFormat: Text.PlainText
+            width: parent.width
+            text: root.backgroundImages.length === 0
+              ? "For a picture background, put images in ~/.config/sp12/backgrounds"
+              : "Add more pictures to ~/.config/sp12/backgrounds"
+            color: root.bar.foreground
+            opacity: 0.5
+            wrapMode: Text.WordWrap
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.caption
           }
 
           Setting {
-            opacity: root.blur ? 1 : 0.5
+            visible: root.background !== "image"
+            opacity: root.background === "blur" ? 1 : 0.5
             title: "Blur strength"
             minimum: 1; maximum: 20; step: 1
             value: root.blurStrength

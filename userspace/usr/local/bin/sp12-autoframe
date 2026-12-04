@@ -5,7 +5,9 @@
 #
 #   sp12-autoframe [auto|off|toggle|status|restore] [--face F] [--zoom N]
 #                  [--headroom H] [--speed S] [--hold T] [--boxes on|off]
-#                  [--face-ae on|off] [--blur on|off|toggle] [--blur-strength N]
+#                  [--face-ae on|off] [--background off|blur|image]
+#                  [--background-image FILE] [--blur on|off|toggle]
+#                  [--blur-strength N]
 #   sp12-autoframe plugin install|remove   the Omarchy bar widget (sp12.autoframe)
 #
 #   --face F      face height as a fraction of the frame: 0.30 default
@@ -16,10 +18,19 @@
 #   --hold T      seconds to hold the shot after you leave (3)
 #   --face-ae on|off  expose for the detected face(s), also with framing off
 #                 (on by default; the faces go to the camera HAL's 3A)
-#   --blur on|off|toggle  blur the background behind you (person
+#   --background off|blur|image  what happens behind you (person
 #                 segmentation on the NPU; off by default, independent of
-#                 framing)
+#                 framing). image uses the last --background-image.
+#   --background-image FILE  replace the background with this picture (any
+#                 format ffmpeg reads; scaled and cropped to fill 1920x1080).
+#                 Kept in $XDG_CONFIG_HOME/sp12/backgrounds, where the bar
+#                 widget lists them; implies --background image
+#   --blur on|off|toggle  shorthand: --background blur / off
 #   --blur-strength N  blur radius, 1 (soft) .. 20 (heavy); 5 default
+#
+# The relay runs as root without access to /home and never decodes an image:
+# this tool converts the picture with ffmpeg into a raw NV12 frame in the
+# relay's colour (BT.709, limited range), /run/sp12/background.nv12.
 #
 # Writes /run/sp12/autoframe, which the relay re-reads within a second, so the
 # change applies to the running camera, and saves the same settings to
@@ -30,6 +41,26 @@ set -euo pipefail
 
 ctl=/run/sp12/autoframe
 conf="${XDG_CONFIG_HOME:-$HOME/.config}/sp12/autoframe.conf"
+bg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/sp12/backgrounds"
+bg_raw=/run/sp12/background.nv12
+# The relay's output size (sp12-front-autoframe.env); sp12blur ignores a file
+# of any other size.
+bg_w=1920 bg_h=1080
+
+# make_background FILE: FILE -> $bg_raw (scale to cover, centre crop).
+make_background() {
+	command -v ffmpeg >/dev/null || { echo "sp12-autoframe: background images need ffmpeg" >&2; return 1; }
+	local tmp="$bg_raw.tmp.$$"
+	if ! ffmpeg -nostdin -v error -y -i "$1" -frames:v 1 \
+		-vf "scale=${bg_w}:${bg_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=${bg_w}:${bg_h},scale=out_color_matrix=bt709:out_range=tv" \
+		-pix_fmt nv12 -f rawvideo "$tmp" ||
+		[[ $(stat -c %s "$tmp" 2>/dev/null) != $((bg_w * bg_h * 3 / 2)) ]]; then
+		rm -f "$tmp"
+		echo "sp12-autoframe: could not convert $1" >&2
+		return 1
+	fi
+	chmod 644 "$tmp" && mv -f "$tmp" "$bg_raw"
+}
 
 current() {
 	local v
@@ -68,6 +99,9 @@ if [[ ${1:-} == restore ]]; then
 	[[ -f $conf ]] || exit 0
 	[[ -d $(dirname "$ctl") ]] || { echo "sp12-autoframe: $(dirname "$ctl") missing (is the ISP relay installed?)" >&2; exit 1; }
 	cp -f "$conf" "$ctl.tmp.$$" && mv -f "$ctl.tmp.$$" "$ctl"
+	# /run is empty after boot: rebuild the background frame.
+	img=$(sed -n 's/^background-image=//p' "$conf" | tail -n1)
+	[[ -n $img && -f $img ]] && make_background "$img" || true
 	sed -n 's/^mode=//p' "$ctl"
 	exit 0
 fi
@@ -90,10 +124,34 @@ while [[ $# -gt 0 ]]; do
 	--hold) kv[hold-time]=$(num "${2:-}"); shift ;;
 	--boxes) kv[draw-boxes]=$([[ ${2:-} == on ]] && echo 1 || echo 0); shift ;;
 	--face-ae) kv[face-ae]=$([[ ${2:-} == on ]] && echo 1 || echo 0); shift ;;
+	--background)
+		case "${2:-}" in
+		off | blur | image) kv[background]=$2 ;;
+		*) usage ;;
+		esac
+		shift
+		;;
+	--background-image)
+		src=${2:-}
+		[[ -f $src ]] || { echo "sp12-autoframe: no such file: $src" >&2; exit 1; }
+		src=$(readlink -f "$src")
+		mkdir -p "$bg_dir"
+		if [[ $(dirname "$src") != "$bg_dir" ]]; then
+			dst="$bg_dir/$(basename "$src")"
+			cp -f "$src" "$dst"
+			src=$dst
+		fi
+		[[ -d $(dirname "$bg_raw") ]] || { echo "sp12-autoframe: $(dirname "$bg_raw") missing (is the ISP relay installed?)" >&2; exit 1; }
+		make_background "$src" || exit 1
+		kv[background-image]=$src
+		kv[background]=image
+		shift
+		;;
 	--blur)
 		case "${2:-}" in
-		on | off) kv[blur]=$2 ;;
-		toggle) [[ ${kv[blur]:-off} == on ]] && kv[blur]=off || kv[blur]=on ;;
+		on) kv[background]=blur ;;
+		off) kv[background]=off ;;
+		toggle) [[ ${kv[background]:-off} == off ]] && kv[background]=blur || kv[background]=off ;;
 		*) usage ;;
 		esac
 		shift
@@ -104,6 +162,11 @@ while [[ $# -gt 0 ]]; do
 	shift
 done
 [[ -n $want ]] || want=$(current)
+# 0.10 wrote blur=on|off; background= replaces it.
+if [[ -n ${kv[blur]:-} ]]; then
+	[[ -n ${kv[background]:-} ]] || { [[ ${kv[blur]} == on ]] && kv[background]=blur || kv[background]=off; }
+	unset 'kv[blur]'
+fi
 
 [[ -d $(dirname "$ctl") ]] || { echo "sp12-autoframe: $(dirname "$ctl") missing (is the ISP relay installed?)" >&2; exit 1; }
 {
