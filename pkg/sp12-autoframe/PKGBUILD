@@ -18,7 +18,7 @@
 
 pkgname=sp12-autoframe
 pkgver=0.13
-pkgrel=1
+pkgrel=2
 pkgdesc="Surface Pro 12 (Intel): automatic framing (face-following crop) and background blur or replacement for the front camera through the ISP relay"
 arch=('x86_64')
 url="https://github.com/turbineBMW/surface-pro-12-linux"
@@ -31,7 +31,7 @@ license=('MIT' 'Apache-2.0')
 # happened with OpenCV 5.0 -> 5.1. With them, pacman stops on the update until
 # this package is rebuilt: bump pkgrel and the ranges to the new versions.
 depends=('gstreamer' 'gst-plugins-base-libs' 'openvino-intel-npu-plugin'
-         'opencv>=5.1' 'opencv<5.2' 'openvino>=2026.4.1' 'openvino<2026.4.2'
+         'opencv>=5.1' 'opencv<5.2' 'openvino>=2026.5.1' 'openvino<2026.5.2'
          'sp12-camera-hal>=2025.12.10-9' 'v4l2-relayd' 'intel-npu-driver')
 optdepends=('openvino-intel-gpu-plugin: GPU fallback for the face detector'
             'ffmpeg: picture backgrounds (sp12-autoframe --background-image)')
