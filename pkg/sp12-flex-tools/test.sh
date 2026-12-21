@@ -272,7 +272,10 @@ grep -q 'usr/lib/systemd/system-sleep/sp12-touchpad-mode' "$root/pkg/sp12-flex-t
 # Power-saver extras: follow the profile, put back exactly what was there.
 pt="$scratch/power-tune"
 mkdir -p "$pt/bin" "$pt/sys/module/pcie_aspm/parameters" \
-  "$pt/sys/bus/pci/devices/0000:00:02.0/power" "$pt/sys/bus/pci/devices/0000:00:14.3/power"
+  "$pt/sys/bus/pci/devices/0000:00:02.0/power" "$pt/sys/bus/pci/devices/0000:00:14.3/power" \
+  "$pt/sys/class/power_supply/BAT1" "$pt/sys/class/power_supply/ADP1"
+echo Battery >"$pt/sys/class/power_supply/BAT1/type"
+echo Mains >"$pt/sys/class/power_supply/ADP1/type"
 cat >"$pt/bin/busctl" <<'STUB'
 #!/bin/bash
 echo "s \"$(<"$PT/profile")\""
@@ -290,6 +293,7 @@ pt_reset() {
   echo '[default] performance powersave powersupersave' >"$pt/sys/module/pcie_aspm/parameters/policy"
   echo auto >"$pt/sys/bus/pci/devices/0000:00:02.0/power/control"
   echo on >"$pt/sys/bus/pci/devices/0000:00:14.3/power/control"
+  echo 1 >"$pt/sys/class/power_supply/ADP1/online"
   echo off >"$pt/wifi"
   rm -rf "$pt/run" "$pt/conf"
 }
@@ -305,7 +309,11 @@ pt_state() {
 stock='[default] performance powersave powersupersave auto on wifi=off'
 
 pt_reset; pt_run balanced --apply
-[[ $(pt_state) == "$stock" && ! -e $pt/run/applied ]] || fail "balanced leaves everything alone"
+[[ $(pt_state) == "$stock" && ! -e $pt/run/applied ]] || fail "balanced on AC leaves everything alone"
+echo 0 >"$pt/sys/class/power_supply/ADP1/online"
+pt_run balanced --apply
+[[ $(pt_state) == "powersupersave auto auto wifi=off" ]] ||
+  fail "balanced on battery turns on ASPM and PCI runtime PM without Wi-Fi power save"
 pt_run power-saver --apply
 [[ $(pt_state) == "powersupersave auto auto wifi=on" ]] ||
   fail "power-saver turns on ASPM powersupersave, runtime PM everywhere and Wi-Fi power save"
@@ -313,7 +321,7 @@ pt_run power-saver --apply
 pt_run performance --apply
 [[ $(pt_state) == "default auto on wifi=off" ]] ||
   fail "leaving power-saver restores the boot settings, not the ones it applied (even after a second apply)"
-[[ $(pt_run power-saver) == "Profile: power-saver"$'\n'"Power-saver extras: not applied"* ]] ||
+[[ $(pt_run power-saver) == "Profile: power-saver (battery)"$'\n'"Power-saver extras: not applied"* ]] ||
   fail "the status shows the profile and whether the extras are on"
 
 pt_reset; echo wifi=0 >"$pt/conf"; pt_run power-saver --apply
@@ -327,7 +335,8 @@ pt_reset; pt_run power-saver --apply; pt_run power-saver --restore
 
 for f in "usr/bin/sp12-power-tune" "usr/lib/systemd/system/sp12-power-tune.service" \
   "usr/lib/systemd/system/power-profiles-daemon.service.wants/sp12-power-tune.service" \
-  "usr/lib/NetworkManager/dispatcher.d/90-sp12-power-tune" "usr/lib/systemd/system-sleep/sp12-power-tune"; do
+  "usr/lib/NetworkManager/dispatcher.d/90-sp12-power-tune" "usr/lib/systemd/system-sleep/sp12-power-tune" \
+  "usr/lib/udev/rules.d/70-sp12-power-tune.rules" "usr/lib/systemd/system-sleep/sp12-nfc"; do
   grep -q "$f" "$root/pkg/sp12-flex-tools/PKGBUILD" || fail "the package installs $f"
 done
 
@@ -350,4 +359,163 @@ SP12_PACMAN_CONF=$pc "$hold" >/dev/null
 grep -q 'omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages' "$root/pkg/sp12-flex-tools/PKGBUILD" ||
   fail "the package ships the hold hook"
 
-echo "ok - sp12-flex-tools Flex Keyboard, touchpad and power-tune checks"
+# Closed-loop thermal limiter (sp12-thermal): exercises skin/battery/charger
+# PID loops, PSU discharge guard, PROCHOT backoff, resume drift recovery,
+# config overrides and --restore against a fake /sys tree.
+python3 - "$u/usr/local/bin/sp12-thermal" "$scratch/thermal" <<'PY' || fail "sp12-thermal checks failed"
+import importlib.machinery, importlib.util, os, sys
+
+script, base = sys.argv[1], sys.argv[2]
+loader = importlib.machinery.SourceFileLoader("sp12_thermal", script)
+spec = importlib.util.spec_from_loader("sp12_thermal", loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["sp12_thermal"] = mod
+loader.exec_module(mod)
+
+sys_root = os.path.join(base, "sys")
+run_dir = os.path.join(base, "run")
+conf_path = os.path.join(base, "thermal.conf")
+
+def mk(rel, val):
+    p = os.path.join(sys_root, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as f:
+        f.write(f"{val}\n")
+
+def setup_sys():
+    mk("class/hwmon/hwmon5/name", "surface_thermal")
+    mk("class/hwmon/hwmon5/temp1_label", "I_RTS1")
+    mk("class/hwmon/hwmon5/temp1_input", "36000")
+    mk("class/hwmon/hwmon5/temp2_label", "I_RTS2")
+    mk("class/hwmon/hwmon5/temp2_input", "40000")
+    mk("class/hwmon/hwmon5/temp5_label", "I_RTS5")
+    mk("class/hwmon/hwmon5/temp5_input", "36000")
+    mk("class/hwmon/hwmon5/temp9_label", "I_VTS1")
+    mk("class/hwmon/hwmon5/temp9_input", "36000")
+    mk("class/hwmon/hwmon2/name", "surface_fan")
+    mk("class/hwmon/hwmon2/fan1_input", "3000")
+    mk("class/hwmon/hwmon6/name", "coretemp")
+    mk("class/hwmon/hwmon6/temp1_input", "55000")
+    mk("class/powercap/intel-rapl:0/constraint_0_power_limit_uw", "30000000")
+    mk("class/powercap/intel-rapl:0/constraint_1_power_limit_uw", "65000000")
+    mk("class/powercap/intel-rapl:0/constraint_0_time_window_us", "27983872")
+    mk("class/powercap/intel-rapl:0/max_energy_range_uj", "4294967296")
+    mk("class/power_supply/ADP1/online", "1")
+    mk("class/power_supply/BAT1/status", "Not charging")
+    mk("class/power_supply/BAT1/power_now", "0")
+    mk("class/power_supply/BAT1/capacity", "80")
+    mk("class/platform-profile/platform-profile-0/profile", "balanced")
+    mk("class/drm/card0/device/tile0/gt0/freq0/act_freq", "1500")
+    mk("class/drm/card0/device/tile0/gt0/freq0/throttle/reasons", "none")
+    mk("class/drm/card0/device/tile0/gt0/freq0/throttle/reason_prochot", "0")
+
+setup_sys()
+profiles, opts = mod.load_config(conf_path)
+hw = mod.SysfsHardware(sys_root, use_dbus=False)
+ctrl = mod.ThermalController(hw, profiles, opts, run_dir)
+ctrl.snapshot_orig()
+
+# 1. Cool balanced state caps boot 30W/65W down to 22W/35W.
+st = ctrl.step(dt=2.0, force_write=True)
+assert st["limiter"] == "nominal" and st["pl1_w"] == 22.0 and st["pl2_w"] == 35.0, st
+
+# 2. Rising skin temperature above 45C engages skin PID and tightens PL2/tau.
+for temp_mc in (44000, 44800, 45500, 46000, 46500, 46500, 46500):
+    mk("class/hwmon/hwmon5/temp9_input", str(temp_mc))
+    st = ctrl.step(dt=2.0)
+assert st["limiter"] == "skin" and st["pl1_w"] < 18.0, st
+assert st["pl2_w"] == st["pl1_w"] + 3.0 and st["tau_s"] == 4.0, st
+
+# 3. Switching to performance raises ceiling and relaxes toward 48C target.
+mk("class/platform-profile/platform-profile-0/profile", "performance")
+prev_pl1 = st["pl1_w"]
+for _ in range(4):
+    st = ctrl.step(dt=2.0)
+assert st["skin_target_c"] == 48.0 and st["pl1_w"] > prev_pl1, st
+
+# 4. Charger hotspot (I_RTS2) guardrail takes over when charger heats up.
+mk("class/hwmon/hwmon5/temp9_input", "38000")
+ctrl.skin_pid.reset()
+for temp_mc in (58000, 59500, 60500, 61000, 61000):
+    mk("class/hwmon/hwmon5/temp2_input", str(temp_mc))
+    st = ctrl.step(dt=2.0)
+assert st["limiter"] == "charger" and st["pl1_w"] < 22.0, st
+
+# 5. AC PSU discharge guard trims PL1 when battery discharges on AC.
+mk("class/hwmon/hwmon5/temp2_input", "40000")
+ctrl.chg_pid.reset()
+mk("class/power_supply/BAT1/status", "Discharging")
+mk("class/power_supply/BAT1/power_now", "6000000")
+for _ in range(8):
+    st = ctrl.step(dt=2.0)
+assert st["limiter"] == "psu_bcdr" and st["pl1_w"] < 22.0, st
+
+# 6. Hardware PROCHOT catch backs off PL1 immediately.
+mk("class/power_supply/BAT1/status", "Not charging")
+mk("class/power_supply/BAT1/power_now", "0")
+ctrl.psu_guard.reset()
+st_before = ctrl.step(dt=2.0)
+mk("class/drm/card0/device/tile0/gt0/freq0/throttle/reason_prochot", "1")
+st_ph = ctrl.step(dt=2.0)
+assert st_ph["limiter"] == "prochot" and st_ph["pl1_w"] <= st_before["pl1_w"] - 3.0, st_ph
+mk("class/drm/card0/device/tile0/gt0/freq0/throttle/reason_prochot", "0")
+
+# 7. Suspend/resume RAPL reset is automatically detected and re-applied.
+mk("class/powercap/intel-rapl:0/constraint_0_power_limit_uw", "30000000")
+st_res = ctrl.step(dt=2.0)
+assert hw.read_rapl()[0] == st_res["pl1_w"], hw.read_rapl()
+
+# 8. --restore brings back original boot 30W/65W/28s limits.
+ctrl.restore()
+pl1, pl2, tau = hw.read_rapl()
+assert pl1 == 30.0 and pl2 == 65.0 and tau == 27983872, (pl1, pl2, tau)
+
+# 9. Config file overrides take effect.
+with open(conf_path, "w") as f:
+    f.write("psu_guard=0\nbalanced_skin_c=43.5\nperformance_max_pl1_w=20.0\n")
+p2, o2 = mod.load_config(conf_path)
+assert o2["psu_guard"] is False and p2["balanced"].skin_target_c == 43.5 and p2["performance"].max_pl1_ac_w == 20.0
+
+# 10. PPD D-Bus profile takes precedence over sysfs (maps power-saver -> low-power).
+hw_dbus = mod.SysfsHardware(sys_root, use_dbus=True)
+hw_dbus._query_ppd_profile = lambda: "performance"
+os.remove(os.path.join(sys_root, "class/platform-profile/platform-profile-0/profile"))
+assert hw_dbus.read_profile() == "performance"
+hw_dbus._ppd_checked_at = 0.0
+hw_dbus._query_ppd_profile = lambda: "low-power"
+assert hw_dbus.read_profile() == "low-power"
+
+# 11. Event-driven PPD mode uses cached profile without polling busctl, and
+#     adaptive polling backs off to 10 s when cool/idle.
+calls = [0]
+def count_poll():
+    calls[0] += 1
+    return "balanced"
+hw_dbus._query_ppd_profile = count_poll
+hw_dbus.enable_ppd_event_mode(True)
+hw_dbus.set_ppd_profile("power-saver")
+hw_dbus._ppd_checked_at = 0.0
+assert hw_dbus.read_profile() == "low-power" and calls[0] == 0
+cool_state = {
+    "limiter": "nominal",
+    "pkg_w": 2.5,
+    "ac_online": False,
+    "bat_status": "Discharging",
+    "skin_target_c": 45.0,
+    "batt_target_c": 48.0,
+    "charger_target_c": 56.0,
+    "temps_c": {"I_VTS1": 34.0, "I_RTS5": 32.0, "I_RTS2": 36.0},
+}
+assert mod.next_poll_interval(cool_state) == mod.IDLE_POLL_INTERVAL_S
+warm_state = dict(cool_state, temps_c={"I_VTS1": 41.0, "I_RTS5": 32.0, "I_RTS2": 36.0})
+assert mod.next_poll_interval(warm_state) == mod.POLL_INTERVAL_S
+loaded_state = dict(cool_state, pkg_w=12.0)
+assert mod.next_poll_interval(loaded_state) == mod.POLL_INTERVAL_S
+PY
+
+for f in "usr/bin/sp12-thermal" "usr/lib/systemd/system/sp12-thermal.service" \
+  "usr/lib/udev/rules.d/70-sp12-thermal.rules" "usr/lib/systemd/system-sleep/sp12-thermal"; do
+  grep -q "$f" "$root/pkg/sp12-flex-tools/PKGBUILD" || fail "the package installs $f"
+done
+
+echo "ok - sp12-flex-tools Flex Keyboard, touchpad, power-tune and thermal checks"

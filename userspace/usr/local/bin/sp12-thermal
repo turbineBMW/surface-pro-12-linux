@@ -1,0 +1,1012 @@
+#!/usr/bin/env python3
+"""Closed-loop thermal and power limiter for the Surface Pro 12 (Intel).
+
+The Surface Pro 12 disables Intel DPTF/IPF (PCI 00:04.0) and runs Microsoft's
+MPTF on Windows using the EC's skin/board sensors (surface_thermal hwmon) and
+RAPL power limits. Without it on Linux, the SoC runs at boot-default 30 W PL1 /
+65 W PL2 until the EC hits its hard PROCHOT safety trip (~53 C skin / hot
+battery controller) and clamps clocks for ~30 s.
+
+sp12-thermal closes that loop in userspace:
+  - Skin PID on I_VTS1 (EC virtual skin temp, \\_SB.TS09 in Windows MPTF)
+  - Battery guardrail on I_RTS5 (\\_SB.TS05) and charger/power-path on I_RTS2
+  - AC PSU discharge guard (Windows MPTF PSU_BCDR_I) so undersized chargers do
+    not drain and heat the battery under load
+  - Tight PL2 + 4 s PL1 window tracking when warm for smooth, cliff-free clocks
+  - Profile-aware targets following /sys/class/platform-profile (PPD)
+
+Usage:
+  sp12-thermal [status]    show sensors, fan, RAPL limits and active limiter
+  sp12-thermal watch       live 2 s monitor (works without root)
+  sp12-thermal --daemon    run the closed-loop controller (systemd service)
+  sp12-thermal --apply     one-shot cap enforcement (sleep hook)
+  sp12-thermal --restore   restore original boot RAPL limits (ExecStopPost)
+
+Optional overrides in /etc/sp12/thermal.conf (key=value):
+  psu_guard=0|1                  limit PL1 if battery discharges on AC (default 1)
+  min_pl1_w=5.0                  hard PL1 floor in watts
+  balanced_skin_c=45.0           skin target in balanced profile
+  balanced_max_pl1_w=22.0        max PL1 on AC in balanced profile
+  performance_skin_c=48.0        skin target in performance profile
+  performance_max_pl1_w=25.0     max PL1 in performance profile
+  low_power_skin_c=44.0          skin target in low-power profile
+  low_power_max_pl1_w=15.0       max PL1 in low-power profile
+"""
+
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+
+SYS = os.environ.get("SP12_THERMAL_SYS", "/sys")
+RUN_DIR = os.environ.get("SP12_THERMAL_RUN", "/run/sp12-thermal")
+CONF_PATH = os.environ.get("SP12_THERMAL_CONF", "/etc/sp12/thermal.conf")
+
+POLL_INTERVAL_S = 2.0
+IDLE_POLL_INTERVAL_S = 10.0
+IDLE_PKG_W_THRESH = 8.0
+IDLE_TEMP_MARGIN_C = 5.0
+STATE_STALE_S = 25.0
+QUANT_W = 0.25
+TAU_NOMINAL_US = 10_000_000
+TAU_ACTIVE_US = 4_000_000
+PL2_HEADROOM_W = 3.0
+
+
+@dataclass
+class ProfileConfig:
+    skin_target_c: float
+    batt_target_c: float
+    charger_target_c: float
+    max_pl1_ac_w: float
+    max_pl1_bat_w: float
+    max_pl2_w: float
+    init_pl1_w: float
+
+
+# Targets grounded in Windows 931WONOLED.bin (MPTF) + live SP12 thermal runs:
+#   balanced    -> 45.0 C skin (SKIN_TARGET_REC = 3181 dK), fan caps ~5760 RPM
+#   balanced-p  -> 47.0 C skin (SKIN_TARGET_BETTER = 3201 dK)
+#   performance -> 48.0 C skin (SKIN_TARGET_GAMING = 3211 dK), fan unlocks ~7400 RPM
+#   MCU PROCHOT is 53.0 C skin (3261 dK); SAFE_BATT_HOT is 56.0 C (3291 dK).
+DEFAULT_PROFILES = {
+    "low-power": ProfileConfig(
+        skin_target_c=44.0,
+        batt_target_c=48.0,
+        charger_target_c=55.0,
+        max_pl1_ac_w=15.0,
+        max_pl1_bat_w=14.0,
+        max_pl2_w=25.0,
+        init_pl1_w=15.0,
+    ),
+    "balanced": ProfileConfig(
+        skin_target_c=45.0,
+        batt_target_c=48.0,
+        charger_target_c=56.0,
+        max_pl1_ac_w=22.0,
+        max_pl1_bat_w=20.0,
+        max_pl2_w=35.0,
+        init_pl1_w=18.0,
+    ),
+    "balanced-performance": ProfileConfig(
+        skin_target_c=47.0,
+        batt_target_c=49.0,
+        charger_target_c=58.0,
+        max_pl1_ac_w=23.0,
+        max_pl1_bat_w=21.0,
+        max_pl2_w=35.0,
+        init_pl1_w=20.0,
+    ),
+    "performance": ProfileConfig(
+        skin_target_c=48.0,
+        batt_target_c=50.0,
+        charger_target_c=59.0,
+        max_pl1_ac_w=25.0,
+        max_pl1_bat_w=23.0,
+        max_pl2_w=35.0,
+        init_pl1_w=22.0,
+    ),
+}
+
+
+def log(msg: str) -> None:
+    print(f"sp12-thermal: {msg}", file=sys.stderr, flush=True)
+
+
+def rd(path: str, default: str = "") -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def rdi(path: str, default=None):
+    val = rd(path)
+    if not val:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        return default
+
+
+def wr(path: str, val) -> bool:
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"{val}\n")
+        return True
+    except OSError as e:
+        log(f"write failed {path}: {e}")
+        return False
+
+
+def quantize_w(watts: float) -> float:
+    return round(watts / QUANT_W) * QUANT_W
+
+
+def load_config(path: str = CONF_PATH):
+    profiles = {
+        k: ProfileConfig(**v.__dict__) for k, v in DEFAULT_PROFILES.items()
+    }
+    opts = {
+        "psu_guard": True,
+        "min_pl1_w": 5.0,
+        "psu_guard_min_pl1_w": 10.0,
+        "psu_discharge_thresh_w": 1.5,
+        "skin_emergency_c": 51.0,
+        "batt_emergency_c": 53.0,
+        "charger_emergency_c": 63.0,
+    }
+    if not os.path.isfile(path):
+        return profiles, opts
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.split("#", 1)[0].strip()
+                if not line or "=" not in line:
+                    continue
+                key, val = (p.strip() for p in line.split("=", 1))
+                try:
+                    if key == "psu_guard":
+                        opts["psu_guard"] = val.lower() in ("1", "true", "yes", "on")
+                    elif key in opts:
+                        opts[key] = float(val)
+                    elif key == "balanced_skin_c":
+                        profiles["balanced"].skin_target_c = float(val)
+                    elif key == "balanced_max_pl1_w":
+                        profiles["balanced"].max_pl1_ac_w = float(val)
+                    elif key == "performance_skin_c":
+                        profiles["performance"].skin_target_c = float(val)
+                    elif key == "performance_max_pl1_w":
+                        profiles["performance"].max_pl1_ac_w = float(val)
+                    elif key == "low_power_skin_c":
+                        profiles["low-power"].skin_target_c = float(val)
+                    elif key == "low_power_max_pl1_w":
+                        profiles["low-power"].max_pl1_ac_w = float(val)
+                except ValueError:
+                    log(f"ignoring invalid config entry: {key}={val}")
+    except OSError as e:
+        log(f"could not read {path}: {e}")
+    return profiles, opts
+
+
+class ThermalPID:
+    """Velocity-form PI controller on filtered sensor measurements.
+
+    Designed for EC sensors that update in ~0.1 C steps every ~5-6 s:
+    - Uses an EWMA filter (tau=6 s) for the rate-of-change term so quantized
+      EC steps do not create sawtooth spikes.
+    - Engages smoothly (bumpless) once within start_offset_c of target.
+    - Disengages with hysteresis once cool and back at the ceiling.
+    - Asymmetric slew limits: drops promptly on rising heat, recovers gently.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        kp: float = 2.0,
+        ki: float = 0.12,
+        start_offset_c: float = 1.5,
+        release_offset_c: float = 2.5,
+        deadband_c: float = 0.25,
+        filter_tau_s: float = 6.0,
+        max_drop_w: float = 1.5,
+        max_rise_w: float = 0.5,
+    ):
+        self.name = name
+        self.kp = kp
+        self.ki = ki
+        self.start_offset_c = start_offset_c
+        self.release_offset_c = release_offset_c
+        self.deadband_c = deadband_c
+        self.filter_tau_s = filter_tau_s
+        self.max_drop_w = max_drop_w
+        self.max_rise_w = max_rise_w
+        self.active = False
+        self.output_w = None
+        self.t_filt = None
+
+    def reset(self) -> None:
+        self.active = False
+        self.output_w = None
+        self.t_filt = None
+
+    def update(
+        self,
+        temp_c: float,
+        target_c: float,
+        min_w: float,
+        max_w: float,
+        init_w: float,
+        emergency_c: float,
+        dt: float,
+    ) -> float:
+        if temp_c is None:
+            return max_w
+
+        dt = max(dt, 0.5)
+        if self.t_filt is None:
+            self.t_filt = temp_c
+            d_t = 0.0
+        else:
+            alpha = dt / (self.filter_tau_s + dt)
+            new_filt = self.t_filt + alpha * (temp_c - self.t_filt)
+            d_t = new_filt - self.t_filt
+            self.t_filt = new_filt
+
+        if temp_c >= emergency_c:
+            self.active = True
+            self.output_w = min_w
+            return min_w
+
+        if not self.active:
+            if temp_c >= target_c - self.start_offset_c:
+                self.active = True
+                self.output_w = min(max_w, max(min_w, init_w))
+                self.t_filt = temp_c
+                d_t = 0.0
+            else:
+                return max_w
+
+        # Clamp physical slew so synthetic/resume jumps do not cause derivative kick.
+        max_dt = 0.125 * dt
+        d_t = max(-max_dt, min(max_dt, d_t))
+
+        err = target_c - temp_c  # negative when hotter than target
+        rate_c_s = d_t / dt
+
+        if abs(err) <= self.deadband_c and abs(rate_c_s) < 0.025:
+            delta = 0.0
+        else:
+            delta = (self.ki * err * dt) - (self.kp * d_t)
+            if err < -1.5:
+                # Extra push if climbing well past target.
+                delta -= 0.4 * (-err - 1.5)
+
+        if delta < -self.max_drop_w:
+            delta = -self.max_drop_w
+        elif delta > self.max_rise_w:
+            delta = self.max_rise_w
+
+        self.output_w = min(max_w, max(min_w, self.output_w + delta))
+
+        if temp_c <= target_c - self.release_offset_c and self.output_w >= max_w - 0.25:
+            self.active = False
+            self.output_w = max_w
+            return max_w
+
+        return self.output_w
+
+
+class PsuDischargeGuard:
+    """Limits PL1 if the battery is discharging while AC is connected.
+
+    Mirrors Windows MPTF's PSU_BCDR_I loop: on undersized USB-C chargers,
+    pulling 30 W+ SoC power drains the battery and heats the charger IC (I_RTS2).
+    """
+
+    def __init__(self, thresh_w: float = 1.5, tau_s: float = 5.0):
+        self.thresh_w = thresh_w
+        self.tau_s = tau_s
+        self.active = False
+        self.ewma_w = 0.0
+        self.output_w = None
+        self.cool_secs = 0.0
+
+    def reset(self) -> None:
+        self.active = False
+        self.ewma_w = 0.0
+        self.output_w = None
+        self.cool_secs = 0.0
+
+    def update(
+        self,
+        ac_online: bool,
+        bat_status: str,
+        bat_power_w: float,
+        current_pl1_w: float,
+        min_w: float,
+        max_w: float,
+        dt: float,
+    ) -> float:
+        if not ac_online:
+            self.reset()
+            return max_w
+
+        disc_w = bat_power_w if bat_status == "Discharging" and bat_power_w > 0 else 0.0
+        alpha = dt / (self.tau_s + dt)
+        self.ewma_w += alpha * (disc_w - self.ewma_w)
+
+        if not self.active:
+            if self.ewma_w >= self.thresh_w:
+                self.active = True
+                self.output_w = min(max_w, max(min_w, current_pl1_w))
+                self.cool_secs = 0.0
+            else:
+                return max_w
+
+        if self.ewma_w > 0.5:
+            self.cool_secs = 0.0
+            drop = min(2.0, 0.35 * (self.ewma_w - 0.3))
+            self.output_w = max(min_w, self.output_w - drop)
+        elif self.ewma_w < 0.25:
+            self.cool_secs += dt
+            if self.cool_secs >= 6.0:
+                self.output_w = min(max_w, self.output_w + 0.5)
+                if self.output_w >= max_w - 0.25:
+                    self.active = False
+                    self.output_w = max_w
+                    return max_w
+
+        return self.output_w
+
+
+class SysfsHardware:
+    def __init__(self, sys_root: str = SYS, use_dbus: bool = True):
+        self.sys = sys_root
+        self.use_dbus = use_dbus and os.environ.get("SP12_THERMAL_NO_DBUS") != "1"
+        self.rapl0 = os.path.join(sys_root, "class/powercap/intel-rapl:0")
+        self.bat1 = os.path.join(sys_root, "class/power_supply/BAT1")
+        self.adp1 = os.path.join(sys_root, "class/power_supply/ADP1")
+        self.prof_path = os.path.join(
+            sys_root, "class/platform-profile/platform-profile-0/profile"
+        )
+        self.gpu_gt0 = os.path.join(sys_root, "class/drm/card0/device/tile0/gt0/freq0")
+        self.surface_thermal = None
+        self.surface_fan = None
+        self.coretemp = None
+        self.temp_map = {}
+        self._last_energy = None
+        self._last_energy_t = None
+        self._max_energy = rdi(f"{self.rapl0}/max_energy_range_uj", 1 << 32)
+        self._ppd_profile = None
+        self._ppd_checked_at = 0.0
+        self._ppd_event_driven = False
+        self._ppd_lock = threading.Lock()
+        self.discover_hwmons()
+
+    def discover_hwmons(self) -> None:
+        self.surface_thermal = None
+        self.surface_fan = None
+        self.coretemp = None
+        self.temp_map = {}
+        for h in sorted(glob.glob(os.path.join(self.sys, "class/hwmon/hwmon*"))):
+            name = rd(f"{h}/name")
+            if name == "surface_thermal":
+                self.surface_thermal = h
+                for lf in sorted(glob.glob(f"{h}/temp*_label")):
+                    idx = os.path.basename(lf).replace("_label", "")
+                    self.temp_map[rd(lf)] = f"{h}/{idx}_input"
+            elif name == "surface_fan":
+                self.surface_fan = h
+            elif name == "coretemp":
+                self.coretemp = h
+
+    def read_temps(self, keys=None, include_pkg: bool = True):
+        if not self.temp_map:
+            self.discover_hwmons()
+        out = {}
+        for lbl, path in self.temp_map.items():
+            if keys is not None and lbl not in keys:
+                continue
+            v = rdi(path)
+            if v is not None:
+                out[lbl] = v / 1000.0
+        if include_pkg and self.coretemp:
+            v = rdi(f"{self.coretemp}/temp1_input")
+            if v is not None:
+                out["Pkg"] = v / 1000.0
+        return out
+
+    def read_fan_rpm(self):
+        if not self.surface_fan:
+            return None
+        return rdi(f"{self.surface_fan}/fan1_input")
+
+    def _query_ppd_profile(self):
+        try:
+            out = subprocess.check_output(
+                [
+                    "busctl",
+                    "get-property",
+                    "org.freedesktop.UPower.PowerProfiles",
+                    "/org/freedesktop/UPower/PowerProfiles",
+                    "org.freedesktop.UPower.PowerProfiles",
+                    "ActiveProfile",
+                ],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.5,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        m = re.match(r'^s\s+"([^"]+)"$', out)
+        if not m:
+            return None
+        ppd = m.group(1)
+        return {"power-saver": "low-power"}.get(ppd, ppd)
+
+    def set_ppd_profile(self, ppd: str) -> None:
+        mapped = {"power-saver": "low-power"}.get(ppd, ppd)
+        if mapped in DEFAULT_PROFILES:
+            with self._ppd_lock:
+                self._ppd_profile = mapped
+                self._ppd_checked_at = time.monotonic()
+
+    def enable_ppd_event_mode(self, enabled: bool = True) -> None:
+        with self._ppd_lock:
+            self._ppd_event_driven = enabled
+
+    def read_profile(self) -> str:
+        # Prefer power-profiles-daemon over sysfs: surface_platform_profile's
+        # sysfs readback can return -EINVAL after switching to performance.
+        if self.use_dbus:
+            with self._ppd_lock:
+                event_driven = self._ppd_event_driven
+                cached = self._ppd_profile
+                checked_at = self._ppd_checked_at
+            now = time.monotonic()
+            if cached is None or (not event_driven and now - checked_at >= 2.0):
+                polled = self._query_ppd_profile()
+                with self._ppd_lock:
+                    self._ppd_profile = polled
+                    self._ppd_checked_at = now
+                    cached = polled
+            if cached in DEFAULT_PROFILES:
+                return cached
+        p = rd(self.prof_path, "balanced")
+        return p if p in DEFAULT_PROFILES else "balanced"
+
+    def read_power_supply(self):
+        ac = rdi(f"{self.adp1}/online", 0) == 1
+        st = rd(f"{self.bat1}/status", "Unknown")
+        pwr_uw = rdi(f"{self.bat1}/power_now", 0) or 0
+        cap = rdi(f"{self.bat1}/capacity")
+        return ac, st, pwr_uw / 1e6, cap
+
+    def read_rapl(self):
+        pl1 = rdi(f"{self.rapl0}/constraint_0_power_limit_uw")
+        pl2 = rdi(f"{self.rapl0}/constraint_1_power_limit_uw")
+        tau = rdi(f"{self.rapl0}/constraint_0_time_window_us")
+        return (
+            pl1 / 1e6 if pl1 is not None else None,
+            pl2 / 1e6 if pl2 is not None else None,
+            tau,
+        )
+
+    def read_pkg_watts(self):
+        e = rdi(f"{self.rapl0}/energy_uj")
+        if e is None:
+            return None
+        now = time.monotonic()
+        if self._last_energy is None:
+            self._last_energy = e
+            self._last_energy_t = now
+            return None
+        dt = now - self._last_energy_t
+        if dt <= 0.1:
+            return None
+        de = (e - self._last_energy) % self._max_energy
+        self._last_energy = e
+        self._last_energy_t = now
+        return de / 1e6 / dt
+
+    def read_gpu(self):
+        freq = rdi(f"{self.gpu_gt0}/act_freq")
+        reasons = rd(f"{self.gpu_gt0}/throttle/reasons", "unknown")
+        prochot = rdi(f"{self.gpu_gt0}/throttle/reason_prochot", 0) == 1
+        return freq, reasons, prochot
+
+    def write_rapl(self, pl1_w: float, pl2_w: float, tau_us: int) -> bool:
+        ok = True
+        ok &= wr(f"{self.rapl0}/constraint_0_power_limit_uw", int(round(pl1_w * 1_000_000)))
+        ok &= wr(f"{self.rapl0}/constraint_1_power_limit_uw", int(round(pl2_w * 1_000_000)))
+        if tau_us is not None:
+            ok &= wr(f"{self.rapl0}/constraint_0_time_window_us", int(tau_us))
+        return ok
+
+
+class ThermalController:
+    def __init__(self, hw: SysfsHardware, profiles, opts, run_dir: str = RUN_DIR):
+        self.hw = hw
+        self.profiles = profiles
+        self.opts = opts
+        self.run_dir = run_dir
+        self.orig_path = os.path.join(run_dir, "orig.json")
+        self.state_path = os.path.join(run_dir, "state.json")
+
+        self.skin_pid = ThermalPID("skin", kp=2.0, ki=0.12, start_offset_c=1.5, release_offset_c=2.5)
+        self.batt_pid = ThermalPID("battery", kp=1.8, ki=0.10, start_offset_c=1.5, release_offset_c=2.5)
+        self.chg_pid = ThermalPID("charger", kp=1.5, ki=0.08, start_offset_c=1.5, release_offset_c=2.5)
+        self.psu_guard = PsuDischargeGuard(thresh_w=opts["psu_discharge_thresh_w"])
+
+        self.last_pl1_w = None
+        self.last_pl2_w = None
+        self.last_tau_us = None
+        self.last_reason = "nominal"
+        self.last_profile = None
+        self.prochot_backoff_w = 0.0
+        self.prochot_count = 0
+
+    def snapshot_orig(self) -> None:
+        os.makedirs(self.run_dir, exist_ok=True)
+        if os.path.exists(self.orig_path):
+            return
+        pl1, pl2, tau = self.hw.read_rapl()
+        if pl1 is None or pl2 is None:
+            return
+        data = {
+            "pl1_uw": int(round(pl1 * 1_000_000)),
+            "pl2_uw": int(round(pl2 * 1_000_000)),
+            "tau_us": tau,
+        }
+        self._write_json(self.orig_path, data)
+
+    def restore(self) -> None:
+        if not os.path.exists(self.orig_path):
+            return
+        try:
+            with open(self.orig_path, "r", encoding="utf-8") as f:
+                orig = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            log(f"could not read {self.orig_path}: {e}")
+            return
+        pl1_w = orig["pl1_uw"] / 1e6
+        pl2_w = orig["pl2_uw"] / 1e6
+        tau_us = orig.get("tau_us")
+        self.hw.write_rapl(pl1_w, pl2_w, tau_us)
+        log(f"restored RAPL PL1={pl1_w:.1f}W PL2={pl2_w:.1f}W")
+        try:
+            os.remove(self.state_path)
+        except OSError:
+            pass
+
+    def _write_json(self, path: str, data: dict) -> None:
+        os.makedirs(self.run_dir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=self.run_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.write("\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    def step(self, dt: float = POLL_INTERVAL_S, force_write: bool = False) -> dict:
+        temps = self.hw.read_temps(keys=("I_VTS1", "I_RTS5", "I_RTS2"), include_pkg=False)
+        profile = self.hw.read_profile()
+        ac, bat_status, bat_w, bat_cap = self.hw.read_power_supply()
+        cur_pl1, cur_pl2, cur_tau = self.hw.read_rapl()
+        pkg_w = self.hw.read_pkg_watts()
+        gpu_freq, gpu_reasons, prochot = self.hw.read_gpu()
+
+        cfg = self.profiles.get(profile, self.profiles["balanced"])
+        max_pl1 = cfg.max_pl1_ac_w if ac else cfg.max_pl1_bat_w
+        min_pl1 = self.opts["min_pl1_w"]
+
+        skin_c = temps.get("I_VTS1")
+        batt_c = temps.get("I_RTS5")
+        chg_c = temps.get("I_RTS2")
+
+        current_ref_pl1 = self.last_pl1_w if self.last_pl1_w is not None else max_pl1
+        init_pl1 = min(cfg.init_pl1_w, current_ref_pl1, max_pl1)
+
+        candidates = [("nominal", max_pl1)]
+
+        skin_pl1 = self.skin_pid.update(
+            skin_c,
+            cfg.skin_target_c,
+            min_pl1,
+            max_pl1,
+            init_pl1,
+            self.opts["skin_emergency_c"],
+            dt,
+        )
+        if self.skin_pid.active:
+            candidates.append(("skin", skin_pl1))
+
+        batt_pl1 = self.batt_pid.update(
+            batt_c,
+            cfg.batt_target_c,
+            min_pl1,
+            max_pl1,
+            init_pl1,
+            self.opts["batt_emergency_c"],
+            dt,
+        )
+        if self.batt_pid.active:
+            candidates.append(("battery", batt_pl1))
+
+        chg_pl1 = self.chg_pid.update(
+            chg_c,
+            cfg.charger_target_c,
+            min_pl1,
+            max_pl1,
+            init_pl1,
+            self.opts["charger_emergency_c"],
+            dt,
+        )
+        if self.chg_pid.active:
+            candidates.append(("charger", chg_pl1))
+
+        if self.opts["psu_guard"]:
+            psu_pl1 = self.psu_guard.update(
+                ac,
+                bat_status,
+                bat_w,
+                current_ref_pl1,
+                self.opts["psu_guard_min_pl1_w"],
+                max_pl1,
+                dt,
+            )
+            if self.psu_guard.active:
+                candidates.append(("psu_bcdr", psu_pl1))
+
+        reason, target_pl1 = min(candidates, key=lambda kv: kv[1])
+
+        # Safety catch if hardware PROCHOT ever fires anyway.
+        if prochot:
+            self.prochot_count += 1
+            self.prochot_backoff_w = min(max_pl1 - min_pl1, self.prochot_backoff_w + 3.0)
+            target_pl1 = max(min_pl1, target_pl1 - self.prochot_backoff_w)
+            reason = "prochot"
+            log(
+                f"WARNING: hardware PROCHOT active (VTS1={skin_c} RTS2={chg_c} RTS5={batt_c}), "
+                f"backing off PL1 to {target_pl1:.2f}W"
+            )
+        elif self.prochot_backoff_w > 0:
+            self.prochot_backoff_w = max(0.0, self.prochot_backoff_w - 0.25)
+            if self.prochot_backoff_w > 0:
+                target_pl1 = max(min_pl1, target_pl1 - self.prochot_backoff_w)
+
+        target_pl1 = quantize_w(min(max_pl1, max(min_pl1, target_pl1)))
+
+        warm = reason != "nominal" or (skin_c is not None and skin_c >= cfg.skin_target_c - 3.0)
+        if warm:
+            target_pl2 = quantize_w(min(cfg.max_pl2_w, target_pl1 + PL2_HEADROOM_W))
+            target_tau = TAU_ACTIVE_US
+        else:
+            target_pl2 = quantize_w(max(target_pl1 + PL2_HEADROOM_W, cfg.max_pl2_w))
+            target_tau = TAU_NOMINAL_US
+
+        # Detect firmware/suspend drift in sysfs RAPL registers.
+        drifted = (
+            cur_pl1 is not None
+            and self.last_pl1_w is not None
+            and abs(cur_pl1 - self.last_pl1_w) >= QUANT_W
+        ) or (
+            cur_pl2 is not None
+            and self.last_pl2_w is not None
+            and abs(cur_pl2 - self.last_pl2_w) >= QUANT_W
+        )
+
+        need_write = (
+            force_write
+            or drifted
+            or self.last_pl1_w is None
+            or abs(target_pl1 - self.last_pl1_w) >= QUANT_W
+            or abs(target_pl2 - (self.last_pl2_w or 0)) >= QUANT_W
+            or target_tau != self.last_tau_us
+        )
+
+        if need_write:
+            if drifted and not force_write:
+                log("detected RAPL reset (resume?), re-applying limits")
+            self.hw.write_rapl(target_pl1, target_pl2, target_tau)
+            self.last_pl1_w = target_pl1
+            self.last_pl2_w = target_pl2
+            self.last_tau_us = target_tau
+
+        if reason != self.last_reason or profile != self.last_profile:
+            fan = self.hw.read_fan_rpm()
+            log(
+                f"profile={profile} ({'AC' if ac else 'BAT'}) limiter={reason} "
+                f"PL1={target_pl1:.2f}W PL2={target_pl2:.2f}W "
+                f"skin={skin_c}C chg={chg_c}C batt={batt_c}C fan={fan}RPM"
+            )
+            self.last_reason = reason
+            self.last_profile = profile
+        else:
+            fan = self.hw.read_fan_rpm() if warm else None
+
+        state = {
+            "timestamp": time.time(),
+            "profile": profile,
+            "ac_online": ac,
+            "bat_status": bat_status,
+            "bat_power_w": round(bat_w, 2),
+            "bat_capacity": bat_cap,
+            "limiter": reason,
+            "pl1_w": target_pl1,
+            "pl2_w": target_pl2,
+            "tau_s": target_tau / 1e6,
+            "pkg_w": round(pkg_w, 2) if pkg_w is not None else None,
+            "skin_target_c": cfg.skin_target_c,
+            "batt_target_c": cfg.batt_target_c,
+            "charger_target_c": cfg.charger_target_c,
+            "temps_c": {k: round(v, 1) for k, v in temps.items()},
+            "fan_rpm": fan,
+            "gpu_freq_mhz": gpu_freq,
+            "gpu_throttle": gpu_reasons,
+            "prochot_count": self.prochot_count,
+        }
+        self._write_json(self.state_path, state)
+        return state
+
+
+def next_poll_interval(state: dict) -> float:
+    """Use 2 s polling when warm/loaded and back off to 10 s when cool and idle."""
+    if not state or state.get("limiter") != "nominal":
+        return POLL_INTERVAL_S
+    pkg_w = state.get("pkg_w")
+    if pkg_w is not None and pkg_w >= IDLE_PKG_W_THRESH:
+        return POLL_INTERVAL_S
+    if state.get("ac_online") and state.get("bat_status") == "Discharging":
+        return POLL_INTERVAL_S
+    temps = state.get("temps_c") or {}
+    checks = (
+        ("I_VTS1", state.get("skin_target_c")),
+        ("I_RTS5", state.get("batt_target_c")),
+        ("I_RTS2", state.get("charger_target_c")),
+    )
+    for key, target in checks:
+        t = temps.get(key)
+        if t is not None and target is not None and t >= target - IDLE_TEMP_MARGIN_C:
+            return POLL_INTERVAL_S
+    return IDLE_POLL_INTERVAL_S
+
+
+def _start_ppd_watcher(hw: SysfsHardware, stop_event: threading.Event, wake_event: threading.Event):
+    """Watch PPD ActiveProfile changes over D-Bus instead of polling busctl."""
+    proc_holder = [None]
+
+    def worker():
+        while not stop_event.is_set():
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "gdbus",
+                        "monitor",
+                        "--system",
+                        "--dest",
+                        "org.freedesktop.UPower.PowerProfiles",
+                        "--object-path",
+                        "/org/freedesktop/UPower/PowerProfiles",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                proc_holder[0] = proc
+            except OSError:
+                hw.enable_ppd_event_mode(False)
+                return
+
+            hw.enable_ppd_event_mode(True)
+            # Re-read once after subscribing so no transition between initial
+            # read and monitor start is missed.
+            cur = hw._query_ppd_profile()
+            if cur:
+                hw.set_ppd_profile(cur)
+                wake_event.set()
+
+            try:
+                for line in proc.stdout:
+                    if stop_event.is_set():
+                        break
+                    if "ActiveProfile" in line:
+                        m = re.search(r"'ActiveProfile':\s*<'([^']+)'>", line)
+                        if m:
+                            hw.set_ppd_profile(m.group(1))
+                        else:
+                            cur = hw._query_ppd_profile()
+                            if cur:
+                                hw.set_ppd_profile(cur)
+                        wake_event.set()
+            finally:
+                proc_holder[0] = None
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                hw.enable_ppd_event_mode(False)
+
+            if not stop_event.is_set():
+                stop_event.wait(5.0)
+
+    t = threading.Thread(target=worker, name="ppd-monitor", daemon=True)
+    t.start()
+
+    def stop():
+        p = proc_holder[0]
+        if p is not None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+
+    return stop
+
+
+def run_daemon() -> int:
+    profiles, opts = load_config()
+    hw = SysfsHardware()
+    ctrl = ThermalController(hw, profiles, opts)
+    ctrl.snapshot_orig()
+
+    stop_event = threading.Event()
+    wake_event = threading.Event()
+    force_next = [True]
+
+    def on_stop(_sig, _frame):
+        stop_event.set()
+        wake_event.set()
+
+    def on_hup(_sig, _frame):
+        force_next[0] = True
+        wake_event.set()
+
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_stop)
+    signal.signal(signal.SIGHUP, on_hup)
+
+    stop_watcher = _start_ppd_watcher(hw, stop_event, wake_event) if hw.use_dbus else (lambda: None)
+
+    log("starting closed-loop thermal controller")
+    last_t = time.monotonic()
+    try:
+        while not stop_event.is_set():
+            wake_event.clear()
+            now = time.monotonic()
+            force = force_next[0]
+            force_next[0] = False
+            dt = now - last_t if not force else POLL_INTERVAL_S
+            last_t = now
+            state = ctrl.step(dt=dt, force_write=force)
+            interval = next_poll_interval(state)
+            wake_event.wait(interval)
+    finally:
+        stop_event.set()
+        stop_watcher()
+
+    log("stopping")
+    return 0
+
+
+def read_daemon_state():
+    path = os.path.join(RUN_DIR, "state.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        age = time.time() - data.get("timestamp", 0)
+        return data, age
+    except (OSError, json.JSONDecodeError):
+        return None, None
+
+
+def cmd_status() -> int:
+    hw = SysfsHardware()
+    temps = hw.read_temps()
+    fan = hw.read_fan_rpm()
+    profile = hw.read_profile()
+    ac, bat_status, bat_w, bat_cap = hw.read_power_supply()
+    pl1, pl2, tau = hw.read_rapl()
+    gpu_freq, gpu_reasons, _ = hw.read_gpu()
+    state, age = read_daemon_state()
+
+    daemon_line = (
+        f"active (limiter={state['limiter']}, updated {age:.1f}s ago)"
+        if state and age is not None and age < STATE_STALE_S
+        else "not running"
+    )
+    print(f"Daemon:   {daemon_line}")
+    print(f"Profile:  {profile} ({'AC' if ac else 'Battery'}, BAT1 {bat_cap}% {bat_status} {bat_w:.1f}W)")
+    tau_s = f"{tau/1e6:.1f}s" if tau is not None else "?"
+    pl1_s = f"{pl1:.2f}W" if pl1 is not None else "?"
+    pl2_s = f"{pl2:.2f}W" if pl2 is not None else "?"
+    pkg_s = f" (draw {state['pkg_w']:.1f}W)" if state and state.get("pkg_w") is not None else ""
+    print(f"RAPL:     PL1={pl1_s} PL2={pl2_s} tau={tau_s}{pkg_s}")
+    if state:
+        print(
+            f"Targets:  skin={state['skin_target_c']:.1f}C "
+            f"batt={state['batt_target_c']:.1f}C chg={state['charger_target_c']:.1f}C"
+        )
+    print(
+        f"Sensors:  skin(VTS1)={temps.get('I_VTS1', 0):.1f}C  "
+        f"chg(RTS2)={temps.get('I_RTS2', 0):.1f}C  "
+        f"batt(RTS5)={temps.get('I_RTS5', 0):.1f}C  "
+        f"vr(RTS1)={temps.get('I_RTS1', 0):.1f}C  "
+        f"pkg={temps.get('Pkg', 0):.0f}C"
+    )
+    print(f"Cooling:  fan={fan} RPM  gpu={gpu_freq} MHz (throttle: {gpu_reasons})")
+    return 0
+
+
+def cmd_watch() -> int:
+    hw = SysfsHardware()
+    print("  Time   | Profile     | Limiter  |  PL1  |  PkgW | Skin |  Chg | Batt |  Pkg |  Fan | GPU_MHz | Thr   | BAT", flush=True)
+    try:
+        while True:
+            temps = hw.read_temps()
+            fan = hw.read_fan_rpm() or 0
+            profile = hw.read_profile()
+            _, bat_status, bat_w, _ = hw.read_power_supply()
+            pl1, _, _ = hw.read_rapl()
+            gpu_freq, gpu_reasons, _ = hw.read_gpu()
+            state, age = read_daemon_state()
+            limiter = state["limiter"] if state and age is not None and age < STATE_STALE_S else "off"
+            pkg_w = state.get("pkg_w") if state and age is not None and age < STATE_STALE_S else None
+            pkg_w_s = f"{pkg_w:5.1f}" if pkg_w is not None else "    -"
+            pl1_s = f"{pl1:5.2f}" if pl1 is not None else "    -"
+            print(
+                f"{time.strftime('%H:%M:%S')} | {profile:11s} | {limiter:8s} | {pl1_s} | {pkg_w_s} | "
+                f"{temps.get('I_VTS1', 0):4.1f} | {temps.get('I_RTS2', 0):4.1f} | "
+                f"{temps.get('I_RTS5', 0):4.1f} | {temps.get('Pkg', 0):4.0f} | "
+                f"{fan:4d} | {gpu_freq or 0:7d} | {gpu_reasons:5s} | {bat_status[:4]} {bat_w:4.1f}W",
+                flush=True,
+            )
+            time.sleep(POLL_INTERVAL_S)
+    except KeyboardInterrupt:
+        return 0
+
+
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if not args or args == ["status"]:
+        return cmd_status()
+    if args == ["watch"]:
+        return cmd_watch()
+    if args == ["--daemon"]:
+        return run_daemon()
+    if args == ["--apply"]:
+        profiles, opts = load_config()
+        hw = SysfsHardware()
+        ctrl = ThermalController(hw, profiles, opts)
+        ctrl.snapshot_orig()
+        ctrl.step(force_write=True)
+        return 0
+    if args == ["--restore"]:
+        profiles, opts = load_config()
+        hw = SysfsHardware()
+        ctrl = ThermalController(hw, profiles, opts)
+        ctrl.restore()
+        return 0
+    print("usage: sp12-thermal [status|watch|--daemon|--apply|--restore]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,4 @@
+# Re-evaluate sp12-power-tune (balanced-on-battery PCIe ASPM + runtime PM) when AC is plugged or unplugged.
+ACTION=="change", SUBSYSTEM=="power_supply", ATTR{type}=="Mains|USB*", \
+  TEST=="/usr/bin/sp12-power-tune", \
+  RUN+="/usr/bin/systemd-run --no-block --collect /usr/bin/sp12-power-tune --apply"

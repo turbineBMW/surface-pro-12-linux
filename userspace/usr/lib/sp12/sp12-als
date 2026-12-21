@@ -12,6 +12,7 @@
 # sits behind the display glass and is insensitive: a TV-lit room reads 0,
 # an overhead-lit room 5-20 lux.
 import glob
+import math
 import os
 import struct
 import sys
@@ -20,6 +21,9 @@ import time
 OUT_DIR = os.environ.get("RUNTIME_DIRECTORY", "/run/sp12-als")
 OUT = os.path.join(OUT_DIR, "lux")
 STALL_SECS = 10
+# Minimum change in log2(lux + 1) before publishing a new reading, so steady
+# room light does not thrash /run/sp12-als/lux or wake desktop watchers.
+LUX_STEP = 0.05
 
 
 def log(msg):
@@ -82,16 +86,18 @@ def stream(dev):
     log("streaming %s (scale %g)" % (node, scale))
     fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK)
     last = time.monotonic()
+    shown_lux = None
     try:
         import select
         poller = select.poll()
         poller.register(fd, select.POLLIN)
         while True:
-            if not poller.poll(1000):
+            if not poller.poll(STALL_SECS * 1000):
                 # A proxy probe or a resume can disable the buffer under us.
-                if time.monotonic() - last > STALL_SECS:
+                if time.monotonic() - last >= STALL_SECS:
                     log("no samples for %ds, re-arming" % STALL_SECS)
                     arm(dev)
+                    shown_lux = None
                     last = time.monotonic()
                 continue
             data = os.read(fd, 4096)
@@ -99,8 +105,11 @@ def stream(dev):
             if n == 0:
                 continue
             raw = struct.unpack_from("<i", data, (n - 1) * 4)[0]
-            publish(max(0.0, (raw + offset) * scale))
+            lux = max(0.0, (raw + offset) * scale)
             last = time.monotonic()
+            if shown_lux is None or abs(math.log2((lux + 1.0) / (shown_lux + 1.0))) >= LUX_STEP:
+                publish(lux)
+                shown_lux = lux
     finally:
         os.close(fd)
         disarm(dev)

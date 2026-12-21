@@ -8,7 +8,9 @@
 # In power-saver this adds, measured on battery at idle (Nov 2026, ~4.9 W):
 #   Wi-Fi power save on                                   about -0.4 W
 #   PCIe ASPM powersupersave, runtime PM on every PCI dev about -0.3 W
-# and puts things back when another profile is chosen.
+# In balanced on battery, PCIe ASPM + runtime PM are also applied (zero
+# latency downside), while Wi-Fi power save stays off until power-saver.
+# Everything is restored when on AC (balanced) or in performance.
 # Things measured and left out: 60 Hz (PSR2 already idles the panel), GPU
 # frequency caps, RAPL/turbo limits (EPP already holds load lower), Bluetooth.
 # Don't enable VRR on the internal panel: it stops PSR and package C-states
@@ -50,6 +52,24 @@ profile() {
 
 wifi_ifaces() { iw dev 2>/dev/null | awk '$1 == "Interface" { print $2 }' || true; }
 
+on_battery() {
+	local ps type scope
+	local has_bat=0 ac_online=0
+	for ps in "$sys"/class/power_supply/*; do
+		[[ -r $ps/type ]] || continue
+		type=$(<"$ps/type")
+		scope=""
+		[[ -r $ps/scope ]] && scope=$(<"$ps/scope")
+		[[ $scope != Device ]] || continue
+		if [[ $type == Battery ]]; then
+			has_bat=1
+		elif [[ $type == Mains || $type == USB* ]]; then
+			[[ -r $ps/online && $(<"$ps/online") == 1 ]] && ac_online=1
+		fi
+	done
+	((has_bat && !ac_online))
+}
+
 # What the system had before the first change, kept in /run so a restarted
 # service doesn't take its own settings for the originals.
 snapshot() {
@@ -63,25 +83,18 @@ snapshot() {
 	mv "$run/runtime-pm.tmp" "$run/runtime-pm"
 }
 
-saver_on() {
-	if ((pcie)); then
-		echo powersupersave >"$aspm" 2>/dev/null || log "ASPM policy not writable"
-		local d
-		for d in "$pci"/*; do
-			echo auto >"$d/power/control" 2>/dev/null || true
-		done
-	fi
-	if ((wifi)); then
-		local i
-		for i in $(wifi_ifaces); do
-			iw dev "$i" set power_save on || log "$i: power save not set"
-		done
-	fi
-	echo power-saver >"$run/applied"
+pcie_on() {
+	((pcie)) || return 0
+	echo powersupersave >"$aspm" 2>/dev/null || log "ASPM policy not writable"
+	local d
+	for d in "$pci"/*; do
+		echo auto >"$d/power/control" 2>/dev/null || true
+	done
+	echo on >"$run/pcie-applied"
 }
 
-saver_off() {
-	[[ -f $run/applied ]] || return 0
+pcie_off() {
+	[[ -f $run/pcie-applied || -f $run/applied ]] || return 0
 	if ((pcie)); then
 		[[ -s $run/aspm ]] && { echo "$(<"$run/aspm")" >"$aspm" 2>/dev/null || log "ASPM policy not restored"; }
 		local dev control
@@ -89,12 +102,32 @@ saver_off() {
 			echo "$control" >"$pci/$dev/power/control" 2>/dev/null || true
 		done <"$run/runtime-pm"
 	fi
+	rm -f "$run/pcie-applied"
+}
+
+wifi_on() {
+	((wifi)) || return 0
+	local i
+	for i in $(wifi_ifaces); do
+		iw dev "$i" set power_save on || log "$i: power save not set"
+	done
+	echo on >"$run/wifi-applied"
+}
+
+wifi_off() {
+	[[ -f $run/wifi-applied || -f $run/applied ]] || return 0
 	if ((wifi)); then
 		local i
 		for i in $(wifi_ifaces); do
 			iw dev "$i" set power_save off || true
 		done
 	fi
+	rm -f "$run/wifi-applied"
+}
+
+restore_all() {
+	pcie_off
+	wifi_off
 	rm -f "$run/applied"
 }
 
@@ -108,21 +141,40 @@ locked() {
 }
 
 apply() {
-	local p
+	local p want_pcie=0 want_wifi=0
 	p=$(profile)
 	if [[ $p == power-saver ]]; then
-		saver_on
-	else
-		saver_off
+		want_pcie=1
+		want_wifi=1
+	elif [[ $p == balanced ]] && on_battery; then
+		want_pcie=1
 	fi
-	log "profile ${p:-unknown}: power-saver extras $([[ -f $run/applied ]] && echo on || echo off)"
+
+	if ((want_pcie)); then pcie_on; else pcie_off; fi
+	if ((want_wifi)); then wifi_on; else wifi_off; fi
+
+	if [[ -f $run/pcie-applied || -f $run/wifi-applied ]]; then
+		echo "${p:-unknown}" >"$run/applied"
+	else
+		rm -f "$run/applied"
+	fi
+	log "profile ${p:-unknown} ($(on_battery && echo bat || echo ac)): pcie=$([[ -f $run/pcie-applied ]] && echo on || echo off) wifi=$([[ -f $run/wifi-applied ]] && echo on || echo off)"
 }
 
 status() {
-	local p i
+	local p i state="not applied"
 	p=$(profile)
-	echo "Profile: ${p:-unknown}"
-	echo "Power-saver extras: $([[ -f $run/applied ]] && echo applied || echo "not applied")$( ((wifi && pcie)) || echo " (config: wifi=$wifi pcie=$pcie)")"
+	if [[ -f $run/pcie-applied && -f $run/wifi-applied ]]; then
+		state="applied (pcie + wifi)"
+	elif [[ -f $run/pcie-applied ]]; then
+		state="applied (pcie only)"
+	elif [[ -f $run/wifi-applied ]]; then
+		state="applied (wifi only)"
+	elif [[ -f $run/applied ]]; then
+		state="applied"
+	fi
+	echo "Profile: ${p:-unknown} ($(on_battery && echo battery || echo ac))"
+	echo "Power-saver extras: ${state}$( ((wifi && pcie)) || echo " (config: wifi=$wifi pcie=$pcie)")"
 	echo "PCIe ASPM: $(grep -o '\[[a-z]*\]' "$aspm" 2>/dev/null | tr -d '[]')"
 	echo "PCI runtime PM: $(cat "$pci"/*/power/control 2>/dev/null | sort | uniq -c | awk '{printf "%s%s %s", sep, $1, $2; sep=", "}')"
 	for i in $(wifi_ifaces); do
@@ -133,7 +185,7 @@ status() {
 case "${1:-}" in
 "") status ;;
 --apply) locked apply ;;
---restore) locked saver_off ;;
+--restore) locked restore_all ;;
 --watch)
 	locked apply
 	# One line per PropertiesChanged; ends when the daemon goes away, and

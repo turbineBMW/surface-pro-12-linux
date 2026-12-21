@@ -690,60 +690,74 @@ class Daemon:
 
     # -- main loop ------------------------------------------------------
     def run(self):
+        sig_r, sig_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        prev_wfd = signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
         signal.signal(signal.SIGTERM, lambda *a: setattr(self, "stop", True))
         signal.signal(signal.SIGINT, lambda *a: setattr(self, "stop", True))
         signal.signal(signal.SIGHUP, lambda *a: setattr(self, "rearm", True))
-        while not self.find_device():
-            log("waiting for an NFC device")
-            for cmd, a in self.g.events(5.0):
-                pass
-            if self.stop:
-                return
-        log("using %s (index %d)" % (self.dev_name, self.dev_idx))
-        if not self.dev_up():
-            raise SystemExit(1)
-        self.start_poll()
-        self.broadcast(self.status())
         try:
-            while not self.stop:
-                if self.sleep_offset() - self.suspended > 2.0:
-                    self.suspended = self.sleep_offset()
-                    log("resumed from suspend")
-                    self.rearm = True
-                if self.rearm:
-                    self.rearm = False
-                    log("restarting discovery")
-                    self.stop_poll()
-                    self.start_poll()
-                    self.broadcast(self.status())
-                if self.repoll_at is not None and time.monotonic() >= self.repoll_at:
-                    self.start_poll()
-                timeout = 0.5
-                if self.repoll_at is not None:
-                    timeout = max(0.05, min(timeout, self.repoll_at - time.monotonic()))
-                try:
-                    r, _, _ = select.select([self.g.sk, self.listener] + self.clients, [], [], timeout)
-                except InterruptedError:
-                    continue
-                if self.listener in r:
-                    self.accept()
-                if any(c in r for c in self.clients):
-                    self.service_clients()
-                if self.g.sk in r or self.g.pending:
-                    for cmd, a in self.g.events(0):
-                        idx = u32(a, ATTR_DEVICE_INDEX, -1) if a else -1
-                        if cmd == EVENT_TARGETS_FOUND and idx == self.dev_idx:
-                            self.targets_found()
-                        elif cmd == EVENT_TARGET_LOST and idx == self.dev_idx:
-                            if not self.polling and self.repoll_at is None:
-                                self.repoll_at = time.monotonic()
-                        elif cmd == EVENT_DEVICE_REMOVED and idx == self.dev_idx:
-                            log("device removed; exiting")
-                            self.dev_idx = None
-                            self.broadcast({"event": "reader", "state": "gone", "device": self.dev_name})
-                            return
+            while not self.find_device():
+                log("waiting for an NFC device")
+                for cmd, a in self.g.events(5.0):
+                    pass
+                if self.stop:
+                    return
+            log("using %s (index %d)" % (self.dev_name, self.dev_idx))
+            if not self.dev_up():
+                raise SystemExit(1)
+            self.start_poll()
+            self.broadcast(self.status())
+            try:
+                while not self.stop:
+                    if self.sleep_offset() - self.suspended > 2.0:
+                        self.suspended = self.sleep_offset()
+                        log("resumed from suspend")
+                        self.rearm = True
+                    if self.rearm:
+                        self.rearm = False
+                        log("restarting discovery")
+                        self.stop_poll()
+                        self.start_poll()
+                        self.broadcast(self.status())
+                    if self.repoll_at is not None and time.monotonic() >= self.repoll_at:
+                        self.start_poll()
+                    # Block indefinitely when idle; wake immediately on netlink
+                    # NFC events, client activity, or SIGTERM/SIGHUP (resume hook).
+                    timeout = None
+                    if self.repoll_at is not None:
+                        timeout = max(0.05, self.repoll_at - time.monotonic())
+                    try:
+                        r, _, _ = select.select([self.g.sk, self.listener, sig_r] + self.clients, [], [], timeout)
+                    except InterruptedError:
+                        continue
+                    if sig_r in r:
+                        try:
+                            os.read(sig_r, 64)
+                        except BlockingIOError:
+                            pass
+                    if self.listener in r:
+                        self.accept()
+                    if any(c in r for c in self.clients):
+                        self.service_clients()
+                    if self.g.sk in r or self.g.pending:
+                        for cmd, a in self.g.events(0):
+                            idx = u32(a, ATTR_DEVICE_INDEX, -1) if a else -1
+                            if cmd == EVENT_TARGETS_FOUND and idx == self.dev_idx:
+                                self.targets_found()
+                            elif cmd == EVENT_TARGET_LOST and idx == self.dev_idx:
+                                if not self.polling and self.repoll_at is None:
+                                    self.repoll_at = time.monotonic()
+                            elif cmd == EVENT_DEVICE_REMOVED and idx == self.dev_idx:
+                                log("device removed; exiting")
+                                self.dev_idx = None
+                                self.broadcast({"event": "reader", "state": "gone", "device": self.dev_name})
+                                return
+            finally:
+                self.shutdown()
         finally:
-            self.shutdown()
+            signal.set_wakeup_fd(prev_wfd)
+            os.close(sig_r)
+            os.close(sig_w)
 
 
 if __name__ == "__main__":

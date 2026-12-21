@@ -16,8 +16,9 @@ needs 7.4).
 | Flex Keyboard + touchpad (attached), hotplug | ✅ | SSAM registry entry `MSHW0743` (`dkms/`) |
 | Battery, AC, fan, temperatures, platform profiles | ✅ | same |
 | Tablet-mode switch (POS) | ✅ | zero-padded source-list fix; source-ID caching stops a posture event storm (~13% CPU) (`dkms/`) |
+| Thermal and power limits | ✅ | `sp12-thermal` (`userspace/`): the SP12 turns off Intel DPTF and relies on Windows' MPTF, so without it the SoC runs at 30 W PL1 / 65 W PL2 until the EC's PROCHOT trip clamps the clocks. It keeps the EC's skin, battery and charger temperatures at per-profile targets by setting the RAPL limits, follows the platform profile and re-applies the limits after resume. `sp12-power-tune` adds ASPM and PCI runtime PM in balanced on battery |
 | Battery charge limit | ✅ | `surface_battery` charge threshold (`dkms/`) + `sp12-charge-limit N\|off` |
-| Suspend, lid-open wake | ✅ | `surface_gpe` entry, GPE `0x30` (`dkms/`); S0ix reached, ~0.3 W asleep. A panic in the EC UART's DMA teardown at suspend, which left the tablet dead after closed-lid wake loops, is fixed in the 7.4 series (`dkms/patches-7.4/0033`, `0034`); `kernel.panic=60` reboots instead of draining; EC wake line off while the lid is closed; lid = suspend-then-hibernate after 12 h; the IPU re-authenticates its firmware after a restore from hibernation (`0035`), so the cameras survive it |
+| Suspend, lid-open wake | ✅ | `surface_gpe` entry, GPE `0x30` (`dkms/`); S0ix reached, ~0.3 W asleep. A panic in the EC UART's DMA teardown at suspend, which left the tablet dead after closed-lid wake loops, is fixed in the 7.4 series (`dkms/patches-7.4/0033`, `0034`); `kernel.panic=60` reboots instead of draining; EC wake line off while the lid is closed; lid = suspend-then-hibernate after 4 h on battery; the IPU re-authenticates its firmware after a restore from hibernation (`0035`), so the cameras survive it |
 | Flex Keyboard backlight | ✅ | attached: LED `:white:kbd_backlight` from `hid-microsoft` (`dkms/`, `0037`), so UPower, `brightnessctl` and the desktop can set it and see the backlight key; detached over Bluetooth the keyboard exposes no backlight control |
 | Keyboard wake from suspend | ✅ | attached (SSAM) and over Bluetooth: DKMS keeps the keyboard's LE link, patched BlueZ (`pkg/bluez-sp12`) quiets it over sleep |
 | Power / volume buttons | ✅ | `soc_button_array` probe-order fix (`dkms/`) |
@@ -49,7 +50,7 @@ needs 7.4).
   libcamera software-ISP default (`environment.d`), and the NFC reader daemon
   (`sp12-nfc`) with its Omarchy plugin (`omarchy/plugins/sp12.nfc`: chime and
   popup on every read; `sp12-nfc plugin install`), plus the pen, charge-limit,
-  light-sensor and IR-camera helpers shipped in `sp12-flex-tools`, and the
+  light-sensor, IR-camera, power-tune and thermal-limiter helpers shipped in `sp12-flex-tools`, and the
   Omarchy hook `omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages`.
 - `isp/` — hardware ISP (IPU7.5 PSYS) userspace: patches for Intel's camera HAL
   and `icamerasrc`, sensor configs, the tools that convert the Windows graph

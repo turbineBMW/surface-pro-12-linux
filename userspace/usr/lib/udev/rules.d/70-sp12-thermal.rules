@@ -1,0 +1,2 @@
+# Surface Pro 12 (Intel): start the closed-loop thermal limiter once EC sensors appear.
+SUBSYSTEM=="hwmon", ATTR{name}=="surface_thermal", TAG+="systemd", ENV{SYSTEMD_WANTS}+="sp12-thermal.service"

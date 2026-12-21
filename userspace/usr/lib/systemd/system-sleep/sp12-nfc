@@ -1,0 +1,5 @@
+#!/bin/sh
+# Restart PN560 NFC discovery after S0ix/hibernate so sp12-nfc can block without polling.
+[ "$1" = post ] || exit 0
+systemctl is-active --quiet sp12-nfc.service && exec systemctl kill -s HUP sp12-nfc.service
+exit 0
