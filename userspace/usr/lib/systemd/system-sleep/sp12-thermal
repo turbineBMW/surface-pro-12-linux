@@ -1,0 +1,5 @@
+#!/bin/sh
+# RAPL MSR limits reset to firmware defaults across S0ix/hibernate.
+[ "$1" = post ] || exit 0
+systemctl is-active --quiet sp12-thermal.service && exec systemctl reload sp12-thermal.service
+exit 0
