@@ -518,4 +518,6 @@ for f in "usr/bin/sp12-thermal" "usr/lib/systemd/system/sp12-thermal.service" \
   grep -q "$f" "$root/pkg/sp12-flex-tools/PKGBUILD" || fail "the package installs $f"
 done
 
+python3 "$root/pkg/sp12-flex-tools/test-nfc.py" "$u/usr/lib/sp12/sp12-nfc" || fail "sp12-nfc: touches and claims"
+
 echo "ok - sp12-flex-tools Flex Keyboard, touchpad, power-tune and thermal checks"

@@ -28,8 +28,12 @@
 #                          then each {"apdu": "<hex>"} is answered with
 #                          {"rsp": "<hex>"}, until {"done": true}, a hang-up, or
 #                          {"lost": "<why>"}. A claimed target is not read or
-#                          reported as a card. This is a plain relay: the program
-#                          must authenticate the other end itself.
+#                          reported as a card. {"done": true} also spends the
+#                          touch: nobody gets that target again until it has left
+#                          the reader, so one touch can't answer two questions.
+#                          "first": true in the claim goes before the others (the
+#                          lock screen). This is a plain relay: the program must
+#                          authenticate the other end itself.
 #
 # Signals: SIGHUP restarts discovery (use it after resume), SIGTERM stops
 # polling and takes the device down before exiting (never remove nxp-nci while
@@ -52,6 +56,9 @@ EXCHANGE_PATH = os.path.join(RUN_DIR, "exchange")
 # How long one relayed conversation may hold the reader.
 EXCHANGE_SECS = 4.0
 MAX_CLAIMS = 8
+# A spent target has left once discovery hasn't found it for this long (it finds
+# one that stays every 0.7 s or so).
+GONE_SECS = 2.0
 
 # Netlink / generic netlink.
 NETLINK_GENERIC, GENL_ID_CTRL, CTRL_CMD_GETFAMILY = 16, 0x10, 3
@@ -480,10 +487,11 @@ def read_target(dev_idx, ev):
 
 
 def relay(t, client, aid):
-    """Let `client` talk to its app on the target. False if the app isn't there."""
+    """Let `client` talk to its app on the target. None if the app isn't there,
+    else whether the client said the touch did its job."""
     sw, body = apdu(t, b"\x00\xA4\x04\x00" + bytes([len(aid)]) + aid + b"\x00")
     if sw != 0x9000:
-        return False
+        return None
     end, buf = time.monotonic() + EXCHANGE_SECS, b""
     try:
         client.settimeout(1.0)
@@ -496,12 +504,12 @@ def relay(t, client, aid):
                 client.settimeout(left)
                 part = client.recv(4096)
                 if not part:
-                    return True
+                    return False
                 buf += part
             line, _, buf = buf.partition(b"\n")
             msg = json.loads(line)
             if "apdu" not in msg:
-                return True
+                return msg.get("done") is True
             rsp = t.transceive(bytes.fromhex(msg["apdu"]))
             client.sendall((json.dumps({"rsp": rsp.hex()}) + "\n").encode())
     except (OSError, ValueError, TypeError, AttributeError) as e:
@@ -509,7 +517,7 @@ def relay(t, client, aid):
             client.sendall((json.dumps({"lost": str(e)}) + "\n").encode())
         except OSError:
             pass
-        return True
+        return False
 
 
 def describe(ev):
@@ -575,7 +583,8 @@ class Daemon:
         self.rearm = False
         self.suspended = self.sleep_offset()
         self.busy = 0        # polls refused in a row
-        self.claims = {}     # client socket -> AID it waits for (None until it says)
+        self.claims = {}     # client socket -> (first, AID) it waits for (None until it says)
+        self.spent = False   # the target on the reader has already answered someone
         self.listener = self.listen(SOCK_PATH)
         self.exchange = self.listen(EXCHANGE_PATH)
 
@@ -727,19 +736,21 @@ class Daemon:
         for c in [c for c in self.claims if c in ready]:
             try:
                 data = c.recv(256)
-                aid = bytes.fromhex(json.loads(data)["claim"]) if data else b""
+                msg = json.loads(data) if data else {"claim": ""}
+                aid = bytes.fromhex(msg["claim"])
             except BlockingIOError:
                 continue
             except (OSError, ValueError, KeyError, TypeError):
                 aid = b""
             if 5 <= len(aid) <= 16 and self.claims[c] is None:
-                self.claims[c] = aid
+                self.claims[c] = (msg.get("first") is True, aid)
             else:  # hung up, or talking out of turn
                 self.drop_claim(c)
 
     def offer(self, ev):
-        """Give the target to the newest program whose app it runs."""
-        waiting = [(c, aid) for c, aid in self.claims.items() if aid]
+        """Give the target to the newest program whose app it runs, the lock
+        screen before any other."""
+        waiting = sorted(((claim, c) for c, claim in self.claims.items() if claim), key=lambda w: w[0][0])
         if not waiting or PROTO_ISO14443 not in ev["protocol_ids"]:
             return False
         try:
@@ -748,8 +759,10 @@ class Daemon:
             log("claimed read: %s" % e)
             return False
         try:
-            for c, aid in reversed(waiting):
-                if relay(t, c, aid):
+            for (_, aid), c in reversed(waiting):
+                done = relay(t, c, aid)
+                if done is not None:
+                    self.spent = done
                     self.drop_claim(c)
                     return True
         except OSError as e:
@@ -785,6 +798,10 @@ class Daemon:
         for t in targets:
             ev = self.target_event(t)
             key = "random" if ev["random_uid"] else ev["uid"] or "none"
+            if self.spent and key == self.last_key and now - self.last_seen < GONE_SECS:
+                self.last_seen = now
+                continue
+            self.spent = False
             if self.offer(ev):
                 self.last_key, self.last_seen = key, time.monotonic()
                 continue
