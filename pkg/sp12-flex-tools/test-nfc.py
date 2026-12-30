@@ -1,5 +1,5 @@
 """sp12-nfc without a reader: who gets a touch, and how often. Usage: test-nfc.py <sp12-nfc>"""
-import errno, importlib.machinery, importlib.util, json, os, socket, sys, tempfile, threading
+import errno, importlib.machinery, importlib.util, json, os, signal, socket, sys, tempfile, threading
 sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader("nfc", sys.argv[1])
 n = importlib.util.module_from_spec(importlib.util.spec_from_loader("nfc", loader))
@@ -28,7 +28,36 @@ class Phone:
         return b"\1\x90\0" if data[1] == 0xA4 and data[5:12].hex().upper() == AID else b"\x6a\x82" if data[1] == 0xA4 else b"hi\x90\0"
 
 
+class Hung:
+    """The socket of a target that left mid-answer: closing it waits like the kernel does."""
+    def __init__(self): self.reads = 0
+    def settimeout(self, secs): pass
+    def send(self, data): pass
+    def recv(self, size):
+        self.reads += 1
+        raise socket.timeout("timed out")
+    def close(self):
+        signal.pause()  # until a signal: 30 s in the kernel
+
+
+# Hanging up on it takes a second, not thirty, and asks for a reset.
+RealTarget, real = n.Target, n.time
+hung = RealTarget.__new__(RealTarget)
+hung.sk = Hung()
+try:
+    hung.transceive(b"x")
+except OSError:
+    pass
+start = real.monotonic()
+hung.close()
+assert real.monotonic() - start < 5 and hung.sk.reads == 2 and RealTarget.stuck
+quick = RealTarget.__new__(RealTarget)
+quick.sk, RealTarget.stuck = socket.socketpair()[0], False
+quick.close()
+assert not RealTarget.stuck
+
 clock = [100.0]
+Phone.stuck = False
 n.Genl, n.Target = Kernel, Phone
 n.time = type("T", (), {"monotonic": staticmethod(lambda: clock[0]), "clock_gettime": staticmethod(lambda c: clock[0]),
                         "CLOCK_BOOTTIME": 0, "strftime": staticmethod(lambda f: "")})
@@ -39,6 +68,13 @@ d.broadcast = cards.append
 
 # A reader stuck after a resume comes back once it has been taken down and up.
 assert [d.start_poll() for _ in range(3)] == [False, False, True] and d.busy == 0
+
+# After a hang-up that got no answer, the reset comes before the next poll.
+d.g.sent = []
+send = d.g.request
+d.g.request = lambda fam, cmd, *a, **k: d.g.sent.append(cmd) or send(fam, cmd, *a, **k)
+Phone.stuck = True
+assert d.start_poll() and d.g.sent == [n.CMD_DEV_DOWN, n.CMD_DEV_UP, n.CMD_START_POLL] and not Phone.stuck
 
 
 def claim(finish, **more):

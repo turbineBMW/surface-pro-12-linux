@@ -204,9 +204,35 @@ class sockaddr_nfc(ctypes.Structure):
 libc = ctypes.CDLL(None, use_errno=True)
 
 
+class Limit:
+    """Interrupt a blocking system call after `secs`.
+
+    When a target leaves in the middle of an exchange, the PN560 may never
+    confirm its deactivation, and the kernel waits 30 s for that with the device
+    locked. The wait ends early for a signal, when it is our call that waits."""
+
+    def __init__(self, secs):
+        self.secs, self.hit = secs, False
+
+    def __enter__(self):
+        self.old = signal.signal(signal.SIGALRM, self.ring)
+        signal.setitimer(signal.ITIMER_REAL, self.secs)
+        return self
+
+    def ring(self, *a):
+        self.hit = True
+
+    def __exit__(self, *a):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, self.old)
+
+
 class Target:
     """A raw NFC socket bound to an activated target (Python can't connect()
     AF_NFC itself, so the connect goes through libc)."""
+
+    # The chip didn't confirm the last deactivation: only a reset helps.
+    stuck = False
 
     def __init__(self, dev_idx, target_idx, protocol):
         self.sk = socket.socket(AF_NFC, socket.SOCK_SEQPACKET, NFC_SOCKPROTO_RAW)
@@ -221,18 +247,34 @@ class Target:
         """Send a frame; return the target's response. The raw socket puts a
         one-byte status header (0 on success) in front of every response."""
         self.sk.send(bytes(data))
+        self.waiting = True
         rsp = self.sk.recv(1024)
+        self.waiting = False
         if not rsp:
             raise OSError(errno.ECONNRESET, "target lost")
         if rsp[0] != 0:
             raise OSError(errno.EIO, "exchange failed (status %d)" % rsp[0])
         return rsp[1:]
 
+    waiting = False
+
     def close(self):
+        """Deactivate the target. An exchange still under way holds on to the
+        socket, and the kernel would then deactivate from a worker nobody can
+        interrupt, so let it end first (the kernel gives it 3 s)."""
         try:
-            self.sk.close()
+            if self.waiting:
+                self.sk.settimeout(2.5)
+                self.sk.recv(1024)
         except OSError:
             pass
+        with Limit(1.0) as limit:
+            try:
+                self.sk.close()
+            except OSError:
+                pass
+        if limit.hit:
+            Target.stuck = True
 
 
 def apdu(t, data):
@@ -626,27 +668,37 @@ class Daemon:
             return False
         return True
 
+    def reset(self):
+        log("resetting the reader")
+        self.g.request(self.g.fam, CMD_DEV_DOWN, self.dev())
+        self.dev_up()
+
     def start_poll(self):
         # Reader protocols plus NFC-DEP target mode: the PN560 needs the
         # listen phase this adds to see passive cards (plan 8b).
         payload = self.dev() + attr(ATTR_IM_PROTOCOLS, struct.pack("I", ALL_IM)) \
             + attr(ATTR_TM_PROTOCOLS, struct.pack("I", 1 << PROTO_NFC_DEP))
-        err, _ = self.g.request(self.g.fam, CMD_START_POLL, payload)
-        if err == errno.EBUSY:
-            self.g.request(self.g.fam, CMD_STOP_POLL, self.dev())
+        if Target.stuck:
+            Target.stuck = False
+            log("the target left without a goodbye")
+            self.reset()
+        with Limit(3.0):
             err, _ = self.g.request(self.g.fam, CMD_START_POLL, payload)
+        if err == errno.EBUSY:
+            with Limit(3.0):
+                self.g.request(self.g.fam, CMD_STOP_POLL, self.dev())
+            with Limit(3.0):
+                err, _ = self.g.request(self.g.fam, CMD_START_POLL, payload)
         if err:
             self.busy += 1
             # The first few, then once an hour: a stuck reader filled the journal.
             if self.busy <= 3 or self.busy % 60 == 0:
-                log("start poll failed: " + os.strerror(err))
+                log("start poll failed: %s" % ("interrupted" if err == 512 else os.strerror(err)))
             if self.busy == 2 or self.busy % 10 == 0:
                 # After some resumes the NCI layer still thinks it is discovering
                 # while the core says it isn't, so STOP_POLL is refused too. Only
                 # taking the device down and up resets both.
-                log("resetting the reader")
-                self.g.request(self.g.fam, CMD_DEV_DOWN, self.dev())
-                self.dev_up()
+                self.reset()
             self.polling = False
             self.repoll_at = time.monotonic() + (2.0 if self.busy < 10 else 60.0)
             return False
