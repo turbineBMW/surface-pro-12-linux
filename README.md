@@ -49,7 +49,8 @@ needs 7.4).
   wired OOB channel), reconnect-on-detach (udev rule + service), the
   libcamera software-ISP default (`environment.d`), and the NFC reader daemon
   (`sp12-nfc`) with its Omarchy plugin (`omarchy/plugins/sp12.nfc`: chime and
-  popup on every read; `sp12-nfc plugin install`), plus the pen, charge-limit,
+  popup on every read; `sp12-nfc plugin install`; `/run/sp12-nfc/exchange`
+  lets a program talk to its own app on a phone or watch), plus the pen, charge-limit,
   light-sensor, IR-camera, power-tune and thermal-limiter helpers shipped in `sp12-flex-tools`, and the
   Omarchy hook `omarchy/hooks/pre-refresh-pacman.d/sp12-hold-packages`.
 - `isp/` — hardware ISP (IPU7.5 PSYS) userspace: patches for Intel's camera HAL
