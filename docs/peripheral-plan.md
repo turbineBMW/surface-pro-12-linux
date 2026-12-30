@@ -596,8 +596,8 @@ reopened it ten seconds later), so face unlock works after a short delay.
 Two notes: the Bluetooth controller is an S4 wake source (`BTPC` in
 `/proc/acpi/wakeup`) and the Flex Keyboard's link is wake-allowed, so a
 touch on the attached keyboard, or its reconnect, wakes the tablet out of
-hibernation to the LUKS prompt (the folded, closed keyboard cannot be
-touched, so the closed-lid case is unaffected); and the first IR stream
+hibernation to the LUKS prompt (this was thought not to affect a closed
+lid; it does, see 2026-12-29 below); and the first IR stream
 after a power loss failing is a vd55g1 wrinkle worth a retry in the driver.
 With the cameras surviving, `HibernateDelaySec` went from 48 h to 12 h (4 h
 since 2026-12-03) and
@@ -642,6 +642,18 @@ the new object's properties are read). Workaround in the hook: after a
 hibernate, once the adapter is powered, bounce it off and on, which emits
 the changes the shell missed; a shell restart also fixes it. Worth an
 upstream Quickshell report with the SIGSTOP reproducer.
+
+**Powered on from hibernation, lid closed (2026-12-29).** The tablet hibernated
+at 02:12 and was found at the LUKS prompt about two hours later, lid still
+closed, 55 -> 49 % (the night before: 3 h 25 m hibernated, 75 -> 75 %). Nothing
+records the S4 wake source, but the Bluetooth controller had ended all 19 of
+that evening's ~2 s closed-lid sleeps (`0000:00:14.7` +1 in the hook's line,
+absent from the 4 h sleep that held), and `0026` kept the keyboard's link into
+the hibernate. The hook now turns the controller's wakeup off while the lid is
+closed (`BT_WAKE_LID_CLOSED=no`), as for the EC line. What the closed keyboard
+sends is not known. The same morning the icon bounce above missed the shell,
+which stalled for 6 s after the restore; it now runs in its own unit
+(`sp12-bt-refresh`) and waits for the shell to answer a ping first.
 
 **IR first start after a restore (2026-11-09, fixed: `0036`, sp12-modules
 1.21).** The cause was not a slow sensor. `acpi_subsys_freeze()` (the ACPI
