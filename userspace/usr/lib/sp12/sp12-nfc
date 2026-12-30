@@ -22,6 +22,14 @@
 #                          each event as it happens, plus a "reader" event on
 #                          connect.
 #   /run/sp12-nfc/last     the last "card" event (for scripts and `sp12-nfc last`).
+#   /run/sp12-nfc/exchange Unix stream socket for a program that talks to its own
+#                          app on a phone or watch. It sends {"claim": "<AID hex>"};
+#                          when a target answers that AID it gets {"open": "<hex>"},
+#                          then each {"apdu": "<hex>"} is answered with
+#                          {"rsp": "<hex>"}, until {"done": true}, a hang-up, or
+#                          {"lost": "<why>"}. A claimed target is not read or
+#                          reported as a card. This is a plain relay: the program
+#                          must authenticate the other end itself.
 #
 # Signals: SIGHUP restarts discovery (use it after resume), SIGTERM stops
 # polling and takes the device down before exiting (never remove nxp-nci while
@@ -40,6 +48,10 @@ import time
 RUN_DIR = os.environ.get("RUNTIME_DIRECTORY", "/run/sp12-nfc")
 SOCK_PATH = os.path.join(RUN_DIR, "events")
 LAST_PATH = os.path.join(RUN_DIR, "last")
+EXCHANGE_PATH = os.path.join(RUN_DIR, "exchange")
+# How long one relayed conversation may hold the reader.
+EXCHANGE_SECS = 4.0
+MAX_CLAIMS = 8
 
 # Netlink / generic netlink.
 NETLINK_GENERIC, GENL_ID_CTRL, CTRL_CMD_GETFAMILY = 16, 0x10, 3
@@ -467,6 +479,39 @@ def read_target(dev_idx, ev):
     return {"kind": "unknown"}
 
 
+def relay(t, client, aid):
+    """Let `client` talk to its app on the target. False if the app isn't there."""
+    sw, body = apdu(t, b"\x00\xA4\x04\x00" + bytes([len(aid)]) + aid + b"\x00")
+    if sw != 0x9000:
+        return False
+    end, buf = time.monotonic() + EXCHANGE_SECS, b""
+    try:
+        client.settimeout(1.0)
+        client.sendall((json.dumps({"open": body.hex()}) + "\n").encode())
+        while True:
+            while b"\n" not in buf:
+                left = end - time.monotonic()
+                if left <= 0 or len(buf) > 4096:
+                    raise OSError(errno.ETIMEDOUT, "exchange took too long")
+                client.settimeout(left)
+                part = client.recv(4096)
+                if not part:
+                    return True
+                buf += part
+            line, _, buf = buf.partition(b"\n")
+            msg = json.loads(line)
+            if "apdu" not in msg:
+                return True
+            rsp = t.transceive(bytes.fromhex(msg["apdu"]))
+            client.sendall((json.dumps({"rsp": rsp.hex()}) + "\n").encode())
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        try:
+            client.sendall((json.dumps({"lost": str(e)}) + "\n").encode())
+        except OSError:
+            pass
+        return True
+
+
 def describe(ev):
     """A title and detail lines for the popup, from the event."""
     kind = ev.get("kind", "unknown")
@@ -529,15 +574,23 @@ class Daemon:
         self.stop = False
         self.rearm = False
         self.suspended = self.sleep_offset()
-        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.busy = 0        # polls refused in a row
+        self.claims = {}     # client socket -> AID it waits for (None until it says)
+        self.listener = self.listen(SOCK_PATH)
+        self.exchange = self.listen(EXCHANGE_PATH)
+
+    @staticmethod
+    def listen(path):
+        sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            os.unlink(SOCK_PATH)
+            os.unlink(path)
         except FileNotFoundError:
             pass
-        self.listener.bind(SOCK_PATH)
-        os.chmod(SOCK_PATH, 0o666)
-        self.listener.listen(8)
-        self.listener.setblocking(False)
+        sk.bind(path)
+        os.chmod(path, 0o666)
+        sk.listen(8)
+        sk.setblocking(False)
+        return sk
 
     @staticmethod
     def sleep_offset():
@@ -574,10 +627,23 @@ class Daemon:
             self.g.request(self.g.fam, CMD_STOP_POLL, self.dev())
             err, _ = self.g.request(self.g.fam, CMD_START_POLL, payload)
         if err:
-            log("start poll failed: " + os.strerror(err))
+            self.busy += 1
+            # The first few, then once an hour: a stuck reader filled the journal.
+            if self.busy <= 3 or self.busy % 60 == 0:
+                log("start poll failed: " + os.strerror(err))
+            if self.busy == 2 or self.busy % 10 == 0:
+                # After some resumes the NCI layer still thinks it is discovering
+                # while the core says it isn't, so STOP_POLL is refused too. Only
+                # taking the device down and up resets both.
+                log("resetting the reader")
+                self.g.request(self.g.fam, CMD_DEV_DOWN, self.dev())
+                self.dev_up()
             self.polling = False
-            self.repoll_at = time.monotonic() + 2.0
+            self.repoll_at = time.monotonic() + (2.0 if self.busy < 10 else 60.0)
             return False
+        if self.busy:
+            log("polling again")
+        self.busy = 0
         self.polling = True
         self.repoll_at = None
         return True
@@ -591,10 +657,11 @@ class Daemon:
             self.stop_poll()
             self.g.request(self.g.fam, CMD_DEV_DOWN, self.dev())
         self.broadcast({"event": "reader", "state": "stopped", "device": self.dev_name})
-        try:
-            os.unlink(SOCK_PATH)
-        except OSError:
-            pass
+        for path in (SOCK_PATH, EXCHANGE_PATH):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
     # -- clients --------------------------------------------------------
     def accept(self):
@@ -640,6 +707,57 @@ class Daemon:
             except OSError:
                 self.drop(c)
 
+    # -- claims ---------------------------------------------------------
+    def accept_claim(self):
+        try:
+            c, _ = self.exchange.accept()
+        except OSError:
+            return
+        c.setblocking(False)
+        if len(self.claims) >= MAX_CLAIMS:
+            c.close()
+            return
+        self.claims[c] = None
+
+    def drop_claim(self, c):
+        self.claims.pop(c, None)
+        c.close()
+
+    def service_claims(self, ready):
+        for c in [c for c in self.claims if c in ready]:
+            try:
+                data = c.recv(256)
+                aid = bytes.fromhex(json.loads(data)["claim"]) if data else b""
+            except BlockingIOError:
+                continue
+            except (OSError, ValueError, KeyError, TypeError):
+                aid = b""
+            if 5 <= len(aid) <= 16 and self.claims[c] is None:
+                self.claims[c] = aid
+            else:  # hung up, or talking out of turn
+                self.drop_claim(c)
+
+    def offer(self, ev):
+        """Give the target to the newest program whose app it runs."""
+        waiting = [(c, aid) for c, aid in self.claims.items() if aid]
+        if not waiting or PROTO_ISO14443 not in ev["protocol_ids"]:
+            return False
+        try:
+            t = Target(self.dev_idx, ev["target_idx"], PROTO_ISO14443)
+        except OSError as e:
+            log("claimed read: %s" % e)
+            return False
+        try:
+            for c, aid in reversed(waiting):
+                if relay(t, c, aid):
+                    self.drop_claim(c)
+                    return True
+        except OSError as e:
+            log("claimed read: %s" % e)
+        finally:
+            t.close()
+        return False
+
     # -- targets --------------------------------------------------------
     def target_event(self, t):
         protos = u32(t, ATTR_PROTOCOLS)
@@ -667,6 +785,9 @@ class Daemon:
         for t in targets:
             ev = self.target_event(t)
             key = "random" if ev["random_uid"] else ev["uid"] or "none"
+            if self.offer(ev):
+                self.last_key, self.last_seen = key, time.monotonic()
+                continue
             repeat = key == self.last_key and now - self.last_seen < QUIET_SECS
             self.last_key, self.last_seen = key, now
             if repeat:
@@ -727,7 +848,7 @@ class Daemon:
                     if self.repoll_at is not None:
                         timeout = max(0.05, self.repoll_at - time.monotonic())
                     try:
-                        r, _, _ = select.select([self.g.sk, self.listener, sig_r] + self.clients, [], [], timeout)
+                        r, _, _ = select.select([self.g.sk, self.listener, self.exchange, sig_r] + self.clients + list(self.claims), [], [], timeout)
                     except InterruptedError:
                         continue
                     if sig_r in r:
@@ -737,6 +858,9 @@ class Daemon:
                             pass
                     if self.listener in r:
                         self.accept()
+                    if self.exchange in r:
+                        self.accept_claim()
+                    self.service_claims(r)
                     if any(c in r for c in self.clients):
                         self.service_clients()
                     if self.g.sk in r or self.g.pending:
