@@ -382,6 +382,10 @@ def mk(rel, val):
     with open(p, "w") as f:
         f.write(f"{val}\n")
 
+EPP_FILE = "devices/system/cpu/cpu0/cpufreq/energy_performance_preference"
+def epp():
+    return open(os.path.join(sys_root, EPP_FILE)).read().strip()
+
 def setup_sys():
     mk("class/hwmon/hwmon5/name", "surface_thermal")
     mk("class/hwmon/hwmon5/temp1_label", "I_RTS1")
@@ -405,6 +409,7 @@ def setup_sys():
     mk("class/power_supply/BAT1/power_now", "0")
     mk("class/power_supply/BAT1/capacity", "80")
     mk("class/platform-profile/platform-profile-0/profile", "balanced")
+    mk(EPP_FILE, "balance_performance")
     mk("class/drm/card0/device/tile0/gt0/freq0/act_freq", "1500")
     mk("class/drm/card0/device/tile0/gt0/freq0/throttle/reasons", "none")
     mk("class/drm/card0/device/tile0/gt0/freq0/throttle/reason_prochot", "0")
@@ -412,19 +417,43 @@ def setup_sys():
 setup_sys()
 profiles, opts = mod.load_config(conf_path)
 hw = mod.SysfsHardware(sys_root, use_dbus=False)
-ctrl = mod.ThermalController(hw, profiles, opts, run_dir)
+class FakeFan(mod.EcFan):
+    def __init__(self):
+        super().__init__("/nonexistent")
+        self.sent = []
+    def send(self, curve):
+        self.sent.append(curve)
+fan = FakeFan()
+ctrl = mod.ThermalController(hw, profiles, opts, run_dir, fan=fan)
 ctrl.snapshot_orig()
 
-# 1. Cool balanced state caps boot 30W/65W down to 22W/35W.
+# 1. Cool balanced state caps boot 30W/65W down to 25W/55W and sets the fan curve.
 st = ctrl.step(dt=2.0, force_write=True)
-assert st["limiter"] == "nominal" and st["pl1_w"] == 22.0 and st["pl2_w"] == 35.0, st
+assert st["limiter"] == "nominal" and st["pl1_w"] == 25.0 and st["pl2_w"] == 55.0, st
+assert fan.sent == [(38.0, 39.0, 43.0, 12)], fan.sent
+assert epp() == "64", epp()
+mk("class/power_supply/ADP1/online", "0")
+ctrl.step(dt=2.0)
+assert epp() == "128", epp()
+mk("class/platform-profile/platform-profile-0/profile", "low-power")
+ctrl.step(dt=2.0)
+assert epp() == "192", epp()
+mk("class/platform-profile/platform-profile-0/profile", "balanced")
+mk("class/power_supply/ADP1/online", "1")
+ctrl.step(dt=2.0)
 
-# 2. Rising skin temperature above 45C engages skin PID and tightens PL2/tau.
-for temp_mc in (44000, 44800, 45500, 46000, 46500, 46500, 46500):
+# 2. Rising skin temperature above 45C engages skin PID without a jump, and
+#    tapers PL2.
+prev = st
+for temp_mc in (44000, 44800, 45500, 46000, 46500, 46500, 46500, 46500, 46500):
     mk("class/hwmon/hwmon5/temp9_input", str(temp_mc))
     st = ctrl.step(dt=2.0)
-assert st["limiter"] == "skin" and st["pl1_w"] < 18.0, st
-assert st["pl2_w"] == st["pl1_w"] + 3.0 and st["tau_s"] == 4.0, st
+    assert prev["pl1_w"] - st["pl1_w"] <= 1.75, (prev, st)
+    if temp_mc == 44800:
+        assert 40.0 < st["pl2_w"] < 55.0, st
+    prev = st
+assert st["limiter"] == "skin" and st["pl1_w"] < 22.0, st
+assert st["pl2_w"] <= st["pl1_w"] + 6.5 and st["tau_s"] == 4.0, st
 
 # 3. Switching to performance raises ceiling and relaxes toward 48C target.
 mk("class/platform-profile/platform-profile-0/profile", "performance")
@@ -439,16 +468,37 @@ ctrl.skin_pid.reset()
 for temp_mc in (58000, 59500, 60500, 61000, 61000):
     mk("class/hwmon/hwmon5/temp2_input", str(temp_mc))
     st = ctrl.step(dt=2.0)
-assert st["limiter"] == "charger" and st["pl1_w"] < 22.0, st
+assert st["limiter"] == "charger" and st["pl1_w"] < 30.0, st
+assert st["fan_boost"] and fan.sent[-1] == (33.0, 34.0, 39.0, 21), fan.sent[-1]
 
-# 5. AC PSU discharge guard trims PL1 when battery discharges on AC.
+#    A failed read of that sensor keeps the limit.
+os.rename(os.path.join(sys_root, "class/hwmon/hwmon5/temp2_input"), os.path.join(base, "gone"))
+before = st["pl1_w"]
+st = ctrl.step(dt=2.0)
+assert st["limiter"] == "charger" and st["pl1_w"] <= before, st
+
+# 5. AC PSU discharge guard ignores a short discharge, trims PL1 on a lasting
+#    one, and leaves bursts (PL2) alone.
 mk("class/hwmon/hwmon5/temp2_input", "40000")
 ctrl.chg_pid.reset()
 mk("class/power_supply/BAT1/status", "Discharging")
 mk("class/power_supply/BAT1/power_now", "6000000")
-for _ in range(8):
+for _ in range(4):
     st = ctrl.step(dt=2.0)
-assert st["limiter"] == "psu_bcdr" and st["pl1_w"] < 22.0, st
+assert st["limiter"] != "psu_bcdr", st
+for _ in range(20):
+    st = ctrl.step(dt=2.0)
+assert st["limiter"] == "psu_bcdr" and 15.0 <= st["pl1_w"] < 28.0, st
+assert st["pl2_w"] == 65.0 and not st["fan_boost"], st
+#    It stops cutting as soon as the charger keeps up, then recovers slowly.
+held = st["pl1_w"]
+mk("class/power_supply/BAT1/status", "Charging")
+for _ in range(5):
+    st = ctrl.step(dt=2.0)
+assert st["pl1_w"] == held, (held, st)
+for _ in range(20):
+    st = ctrl.step(dt=2.0)
+assert held < st["pl1_w"] <= held + 5.0, (held, st)
 
 # 6. Hardware PROCHOT catch backs off PL1 immediately.
 mk("class/power_supply/BAT1/status", "Not charging")
@@ -469,12 +519,15 @@ assert hw.read_rapl()[0] == st_res["pl1_w"], hw.read_rapl()
 ctrl.restore()
 pl1, pl2, tau = hw.read_rapl()
 assert pl1 == 30.0 and pl2 == 65.0 and tau == 27983872, (pl1, pl2, tau)
+assert fan.sent[-1] == mod.FAN_DEFAULT, fan.sent[-1]
+assert epp() == "0", epp()
 
 # 9. Config file overrides take effect.
 with open(conf_path, "w") as f:
-    f.write("psu_guard=0\nbalanced_skin_c=43.5\nperformance_max_pl1_w=20.0\n")
+    f.write("psu_guard=0\nbalanced_skin_c=43.5\nperformance_max_pl1_w=20.0\nperformance_max_pl2_w=40\nfan_control=0\n")
 p2, o2 = mod.load_config(conf_path)
 assert o2["psu_guard"] is False and p2["balanced"].skin_target_c == 43.5 and p2["performance"].max_pl1_ac_w == 20.0
+assert p2["performance"].max_pl2_ac_w == 40.0 and o2["fan_control"] is False
 
 # 10. PPD D-Bus profile takes precedence over sysfs (maps power-saver -> low-power).
 hw_dbus = mod.SysfsHardware(sys_root, use_dbus=True)
