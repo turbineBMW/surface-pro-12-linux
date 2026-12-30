@@ -15,7 +15,7 @@
 # the lid closed logind puts it back to sleep after its 30 s holdoff, so an
 # overnight sleep becomes an hourly record of drain and S0ix residency.
 #
-# Two more things it does, both switchable in /etc/sp12/sleep.conf:
+# More things it does, switchable in /etc/sp12/sleep.conf:
 # - EC_WAKE_LID_CLOSED=no (default): with the lid closed, the EC's wake line
 #   (serial0-0 wakeup, the attached keyboard's only way to wake the system)
 #   is turned off for the sleep and restored at resume. The EC also raises it
@@ -23,6 +23,11 @@
 #   every 33 s for an hour on 2026-11-05 and 2026-11-07; a closed lid means
 #   the keyboard cannot be typed on, and lid-open (ACPI GPE 0x30) and the
 #   power button wake the system regardless.
+# - BT_WAKE_LID_CLOSED=no (default): the same for the Bluetooth controller.
+#   DKMS 0026 then also drops the keyboard's link for the sleep. Left on, the
+#   controller ended 27 closed-lid sleeps after about 2 s on 2026-12-27 and
+#   -28. It is an S4 wake source too, and the likely reason the tablet powered
+#   on out of hibernation on 2026-12-29 and sat at the LUKS prompt, lid closed.
 # - TRACE_EC_EVENTS=yes (default): the surface_aggregator tracepoint for
 #   received EC events is cleared before the sleep and read after it, so the
 #   post line names the EC events that arrived at resume, including the one
@@ -43,6 +48,50 @@
 # stopped answering and lost ~3 W until the battery was flat.
 # SPDX-License-Identifier: MIT
 
+TAG=sp12-sleep
+
+# bt-refresh: started by "post" below as a unit of its own, so it can wait for
+# the shell without holding up the resume.
+if [ "$1" = bt-refresh ]; then
+	# The shell must be handling events again before the bounce: on 2026-12-29
+	# it stalled for 6 s after the restore, missed a bounce made at 2 s and
+	# kept showing Bluetooth off. Its ping only answers once it is.
+	shell=no
+	pid=$(pgrep -o -x quickshell)
+	if [ -n "$pid" ]; then
+		uid=$(stat -c %u "/proc/$pid")
+		# Its own display and path: another Wayland session may be running.
+		shenv() { tr '\0' '\n' < "/proc/$pid/environ" | sed -n "s/^$1=//p"; }
+		omarchy=$(shenv OMARCHY_PATH)
+		display=$(shenv WAYLAND_DISPLAY)
+		for i in $(seq 1 60); do
+			if timeout 5 setpriv --reuid="$uid" --regid="$(id -g "$uid")" --init-groups \
+				env XDG_RUNTIME_DIR="/run/user/$uid" OMARCHY_PATH="$omarchy" WAYLAND_DISPLAY="$display" \
+				"$omarchy/bin/omarchy-shell" shell ping >/dev/null 2>&1; then
+				shell=yes
+				break
+			fi
+			sleep 1
+		done
+	fi
+	for i in $(seq 1 20); do
+		bluetoothctl show 2>/dev/null | grep -q "Powered: yes" && break
+		sleep 0.5
+	done
+	# Off here means the user turned it off (rfkill); leave it.
+	bluetoothctl show 2>/dev/null | grep -q "Powered: yes" || exit 0
+	sleep 2
+	bluetoothctl power off >/dev/null 2>&1
+	sleep 1
+	for i in 1 2 3 4 5; do
+		bluetoothctl power on >/dev/null 2>&1
+		bluetoothctl show 2>/dev/null | grep -q "Powered: yes" && break
+		sleep 1
+	done
+	logger -t $TAG "Bluetooth power bounced so the shell's adapter view catches up (shell answering: $shell)"
+	exit 0
+fi
+
 [ "$1" = pre ] || [ "$1" = post ] || exit 0
 # State in a root-owned subdirectory: /run/sp12 is sticky and world-writable,
 # and fs.protected_regular refuses root a file another user created there.
@@ -52,13 +101,14 @@ mkdir -p "$S"
 BAT=/sys/class/power_supply/BAT1
 LPIT=/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us
 SLP=/sys/kernel/debug/pmc_core/slp_s0_residency_usec
-TAG=sp12-sleep
 # IPU firmware failures after a restore: 0035 failing to authenticate, or
 # the ISYS firmware not booting (what a restore without 0035 gives).
 IPU_FAIL="FW authentication failed|fw boot timeout"
 EC_WAKE=/sys/bus/serial/devices/serial0-0/power/wakeup
+BT_WAKE=$(echo /sys/bus/pci/drivers/btintel_pcie/0000:*/power/wakeup)
 TRACE=/sys/kernel/tracing
 EC_WAKE_LID_CLOSED=no
+BT_WAKE_LID_CLOSED=no
 TRACE_EC_EVENTS=yes
 HIBERNATE_UNLOCK=yes
 UNLOCK_MARKER=/run/sp12-hibernate-restored
@@ -101,6 +151,13 @@ if [ "$1" = pre ]; then
 	else
 		rm -f "$S/ecwake.saved"
 	fi
+	btwake=
+	if [ "$BT_WAKE_LID_CLOSED" = no ] && [ "$(lid)" = closed ] && [ -w "$BT_WAKE" ]; then
+		cat "$BT_WAKE" > "$S/btwake.saved"
+		echo disabled > "$BT_WAKE" && btwake=", Bluetooth wake off (lid closed)"
+	else
+		rm -f "$S/btwake.saved"
+	fi
 	if [ "$TRACE_EC_EVENTS" = yes ] && [ -d "$TRACE/events/surface_aggregator/ssam_rx_event_received" ]; then
 		echo 1 > "$TRACE/events/surface_aggregator/ssam_rx_event_received/enable"
 		echo 1 > "$TRACE/tracing_on"
@@ -111,7 +168,7 @@ if [ "$1" = pre ]; then
 		sentinel=$(tr -dc 0-9 < "$SENTINEL")
 		[ -n "$sentinel" ] && rtcwake -m no -s "$sentinel" >/dev/null 2>&1 && sentinel=", RTC wake in $sentinel s" || sentinel=", sentinel: rtcwake failed"
 	fi
-	logger -t $TAG "pre $2: battery $(pct) % ($(( $(energy) / 1000 )) mWh, $(rd "$BAT/status")), lid $(lid), S0ix counter $(s0ix) us$sentinel$ecwake"
+	logger -t $TAG "pre $2: battery $(pct) % ($(( $(energy) / 1000 )) mWh, $(rd "$BAT/status")), lid $(lid), S0ix counter $(s0ix) us$sentinel$ecwake$btwake"
 	sync
 	exit 0
 fi
@@ -128,6 +185,10 @@ fi
 if [ -s "$S/ecwake.saved" ]; then
 	cat "$S/ecwake.saved" > "$EC_WAKE" 2>/dev/null
 	rm -f "$S/ecwake.saved"
+fi
+if [ -s "$S/btwake.saved" ]; then
+	cat "$S/btwake.saved" > "$BT_WAKE" 2>/dev/null
+	rm -f "$S/btwake.saved"
 fi
 events=
 if [ "$TRACE_EC_EVENTS" = yes ] && [ -r "$TRACE/trace" ]; then
@@ -163,19 +224,9 @@ if [ "$h1" -gt "$h0" ]; then
 	# with a stale "powered off, enabling" snapshot and the bar shows
 	# Bluetooth turned off with a toggle that does nothing (reproduced by
 	# rebinding the driver under a SIGSTOPped client). A power bounce once the
-	# adapter is back emits the property changes it missed. A plain suspend
-	# does not re-create the adapter.
-	for i in $(seq 1 20); do
-		bluetoothctl show 2>/dev/null | grep -q "Powered: yes" && break
-		sleep 0.5
-	done
-	if bluetoothctl show 2>/dev/null | grep -q "Powered: yes"; then
-		sleep 1
-		bluetoothctl power off >/dev/null 2>&1
-		sleep 1
-		bluetoothctl power on >/dev/null 2>&1
-		logger -t $TAG "post $2: Bluetooth power bounced so the shell's adapter view catches up"
-	fi
+	# adapter is back and the shell runs again emits the property changes it
+	# missed. A plain suspend does not re-create the adapter.
+	systemd-run --quiet --no-block --collect --unit=sp12-bt-refresh "$(readlink -f "$0")" bt-refresh
 fi
 # The IR capture node (ISYS Capture 8, /dev/sp12-ir) is wired to GREY 644x604
 # at boot by sp12-ir-camera; something has been seen resetting it to the
