@@ -9,8 +9,8 @@
 # Sources: ../../userspace.
 
 pkgname=sp12-flex-tools
-pkgver=1.40
-pkgrel=2
+pkgver=1.41
+pkgrel=1
 pkgdesc="Surface Pro 12 (Intel): Flex Keyboard Bluetooth OOB pairing, reconnect-on-detach, camera ISP default, battery charge limit, keyboard wake, IR camera wiring, ambient light stream, NFC reader, power-saver extras, closed-loop thermal limiter, package hold for Omarchy refreshes, Secure Boot with own keys"
 arch=('any')
 license=('MIT')

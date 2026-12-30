@@ -5,6 +5,8 @@ After=power-profiles-daemon.service
 
 [Service]
 Type=simple
+# /dev/surface/aggregator, for the EC fan curve
+ExecStartPre=-/usr/bin/modprobe surface_aggregator_cdev
 ExecStart=/usr/bin/sp12-thermal --daemon
 ExecReload=/bin/kill -HUP $MAINPID
 ExecStopPost=/usr/bin/sp12-thermal --restore
